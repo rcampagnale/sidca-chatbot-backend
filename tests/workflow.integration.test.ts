@@ -712,6 +712,20 @@ test("v3.3 error 2: reconcilia la letra de una respuesta con el contenido de la 
   assert.match(multi.result.respuesta, /no puedo asociar de manera inequívoca/i);
 });
 
+test("v3.4 runtime: corrige la letra en una respuesta Groq con Markdown y conserva la cita normativa", async () => {
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes", url: "mock://opciones-crecida-markdown", activo: true }];
+  const question = "Un docente de una escuela rural no puede llegar a trabajar por una crecida extraordinaria de un rio que corta el unico acceso. Comunica oportunamente la situacion y puede comprobarla. Que articulo permite justificar la inasistencia? A) Articulo 35. B) Articulo 41. C) Articulo 49. D) Articulo 52.";
+  const answer = `La justificación de la inasistencia por la crecida extraordinaria del río está contemplada en el **Artículo 49°** del Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes.\n\n> **[ARTÍCULO 49°]**\n> *La justificación de inasistencia motivadas por fenómenos meteorológicos y casos de fuerza mayor debidamente comprobados serán acordadas conforme el presente artículo.*\n\nPor lo tanto, la respuesta correcta es **A) Artículo 49**.`;
+  const before = requests.length;
+  const outcome = await runWithSources(question, sources, { "mock://opciones-crecida-markdown": licenseAuthoritiesReal }, answer);
+  assert.equal(outcome.generated, true); assert.equal(requests.length, before + 1);
+  assert.equal(outcome.result.tipo, "respuesta_ia");
+  assert.match(outcome.result.respuesta, /\*\*C\) Artículo 49\*\*/);
+  assert.doesNotMatch(outcome.result.respuesta, /\*\*A\) Artículo 49\*\*/);
+  assert.match(outcome.result.respuesta, /\*\*Artículo 49°\*\* del Decreto Acuerdo Nº 1092\/2015/);
+  assert.match(outcome.result.respuesta, /\[ARTÍCULO 49°\]/);
+});
+
 test("v3.3 error 3 y 5: artículos inequívocos y consultas temáticas de paternidad responden localmente", async () => {
   const docs = { licencias_generales_decreto_1875_1994_modificado_153_2019: paternityReal };
   const direct = await runWithCurrentManifest("Que establece el articulo 57 del Decreto 1875/1994 de Catamarca modificado en 2019 sobre licencia por paternidad?", docs, "no debe llamarse");
@@ -728,7 +742,9 @@ test("v3.3 error 3 y 5: artículos inequívocos y consultas temáticas de patern
 test("v3.3 error 4: la norma modificatoria se explica desde sus metadatos y limita el fallback", async () => {
   const docs = { licencias_generales_decreto_1875_1994_modificado_153_2019: paternityReal };
   const outcome = await runWithCurrentManifest("Que modifica el Decreto Acuerdo 153/2019 de Catamarca?", docs, "no debe llamarse");
-  assert.equal(outcome.generated, false); assert.match(outcome.result.respuesta, /153\/2019 modifica.*artículo 36.*artículo 57/s);
+  assert.equal(outcome.generated, false); assert.match(outcome.result.respuesta, /153\/2019 dispone.*artículo 36.*artículo 57/s);
+  assert.match(outcome.result.respuesta, /El Decreto Acuerdo 153\/2019 dispone las siguientes modificaciones: su artículo 1 modifica el artículo 36 del Decreto Acuerdo N\.º 1875\/1994[\s\S]*; y su artículo 2 modifica el artículo 57/s);
+  assert.doesNotMatch(outcome.result.respuesta, /153\/2019 modifica el artículo 1 de Decreto Acuerdo 153\/2019/i);
   assert.match(outcome.result.respuesta, /guarda con fines adoptivos.*nacimiento de hijo/i);
   assert.doesNotMatch(outcome.result.respuesta, /beneficios tienen los afiliados|turismo|casa del docente/i);
 });
@@ -736,11 +752,11 @@ test("v3.3 error 4: la norma modificatoria se explica desde sus metadatos y limi
 test("RAG v3.3 final: separa artículos originales y modificatorios sin fingir transcripción literal", async () => {
   const docs = { licencias_generales_decreto_1875_1994_modificado_153_2019: paternityReal };
   const article1 = await runWithCurrentManifest("¿Qué establece el artículo 1 del Decreto 153/2019?", docs, "no debe llamarse");
-  assert.equal(article1.generated, false); assert.match(article1.result.respuesta, /artículo 1 de Decreto Acuerdo 153\/2019 modifica el artículo 36 de Decreto Acuerdo N\.º 1875\/1994/i);
+  assert.equal(article1.generated, false); assert.match(article1.result.respuesta, /artículo 1 del Decreto Acuerdo 153\/2019 modifica el artículo 36 del Decreto Acuerdo N\.º 1875\/1994/i);
   assert.match(article1.result.respuesta, /extracto documental.*no es una transcripción literal completa/i);
   assert.doesNotMatch(article1.result.respuesta, /artículo 1 del Decreto 1875\/1994/);
   const article2 = await runWithCurrentManifest("¿Qué establece el artículo 2 del Decreto 153/2019?", docs, "no debe llamarse");
-  assert.equal(article2.generated, false); assert.match(article2.result.respuesta, /artículo 2 de Decreto Acuerdo 153\/2019 modifica el artículo 57 de Decreto Acuerdo N\.º 1875\/1994/i);
+  assert.equal(article2.generated, false); assert.match(article2.result.respuesta, /artículo 2 del Decreto Acuerdo 153\/2019 modifica el artículo 57 del Decreto Acuerdo N\.º 1875\/1994/i);
   assert.match(article2.result.respuesta, /extracto documental.*no es una transcripción literal completa/i);
   const original57 = await runWithCurrentManifest("¿Qué establece el artículo 57 del Decreto 1875/1994?", docs,
     "El artículo 57 del Decreto Acuerdo 1875/1994 establece la licencia por nacimiento para el agente varón.");
@@ -748,8 +764,8 @@ test("RAG v3.3 final: separa artículos originales y modificatorios sin fingir t
   assert.match(original57.prompt, /Artículo\/s: 57/); assert.doesNotMatch(original57.prompt, /Artículo\/s: 36/);
   assert.match(original57.result.respuesta, /Decreto Acuerdo 1875\/1994/);
   const modifies = await runWithCurrentManifest("¿Qué modifica el Decreto 153/2019?", docs, "no debe llamarse");
-  assert.equal(modifies.generated, false); assert.match(modifies.result.respuesta, /artículo 1 de Decreto Acuerdo 153\/2019 modifica el artículo 36/);
-  assert.match(modifies.result.respuesta, /artículo 2 de Decreto Acuerdo 153\/2019 modifica el artículo 57/);
+  assert.equal(modifies.generated, false); assert.match(modifies.result.respuesta, /su artículo 1 modifica el artículo 36/);
+  assert.match(modifies.result.respuesta, /su artículo 2 modifica el artículo 57/);
   const wrong57 = await runWithCurrentManifest("¿Qué establece el artículo 57 del Decreto 153/2019?", docs, "no debe llamarse");
   assert.equal(wrong57.generated, false); assert.match(wrong57.result.respuesta, /Decreto 153\/2019.*no contiene el\/los artículo\/s solicitado\/s: 57/i);
   assert.doesNotMatch(wrong57.result.respuesta, /Artículo 57 del Decreto 153\/2019 establece/i);
@@ -792,6 +808,80 @@ test("RAG v3.3 final: la respuesta local de paternidad cede ante consultas de va
   assert.equal(missingMaternityArticle.generated, false);
   assert.match(missingMaternityArticle.result.respuesta, /no contiene el\/los artículo\/s solicitado\/s: 27/i);
   assert.doesNotMatch(missingMaternityArticle.result.respuesta, /120 días corridos|10 días hábiles/);
+});
+
+test("v3.4 runtime: valida citas originales, modificatorias, Markdown y discrepancia 56/57", async () => {
+  const docs = {
+    licencias_generales_decreto_1875_1994_modificado_153_2019: paternityReal,
+    licencias_docentes_provincial: licenseEvaluationReal,
+  };
+  const query = "Compara la licencia por maternidad del artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 57 del Decreto 1875/1994, modificado por el Decreto 153/2019";
+  const answers = [
+    "Decreto 1092/2015, artículo 27: hasta 120 días corridos. Decreto 1875/1994, artículo 57: 10 o 15 días hábiles. El Decreto 153/2019 es la norma modificatoria.",
+    "**Artículo 27°** del Decreto Acuerdo Nº\u202F1092/2015 prevé hasta 120 días corridos. **Artículo 57°** del Decreto Acuerdo Nº\u00A01875/1994, modificado por Decreto Acuerdo Nº\u202F153/2019, prevé 10 o 15 días hábiles.",
+    "El Decreto 153/2019, artículo 2, modifica el artículo 57 del Decreto 1875/1994.",
+    "El artículo 2 del Decreto 153/2019 ordena modificar el artículo 57 del Decreto 1875/1994. La redacción publicada lleva el encabezado «ARTICULO 56», pero esa mención describe una discrepancia de encabezado y no atribuye el beneficio al artículo 56.",
+  ];
+  for (const answer of answers) {
+    const before = requests.length;
+    const outcome = await runWithCurrentManifest(query, docs, answer);
+    assert.equal(requests.length, before + 1);
+    assert.equal(outcome.result.tipo, "respuesta_ia", `${JSON.stringify(answer)} => ${outcome.result.error || outcome.result.respuesta}`);
+    assert.equal(outcome.generated, true);
+  }
+  const beforeRejected = requests.length;
+  const rejected = await runWithCurrentManifest(query, docs,
+    "El artículo 27 del Decreto Acuerdo 1092/2015 contiene 120 días corridos; el artículo 57 del Decreto Acuerdo 1875/1994 contempla 10 días hábiles. El artículo 999 del Decreto Acuerdo 777/2020 dispone otra regla.");
+  assert.equal(requests.length, beforeRejected + 1);
+  assert.equal(rejected.result.error, "unsupported_normative_citation_rejected");
+  assert.match(rejected.result.respuesta, /fragmentos documentales verificados para comparar/i);
+  assert.match(rejected.result.respuesta, /Artículo 27 del Decreto Acuerdo Nº 1092\/2015/);
+  assert.match(rejected.result.respuesta, /Artículo 57 del Decreto Acuerdo N\.º 1875\/1994/);
+  assert.match(rejected.result.respuesta, /ciento veinte \(120\) días corridos/);
+  assert.match(rejected.result.respuesta, /10 días hábiles.*15 días hábiles/s);
+  assert.match(rejected.result.respuesta, /aplicación específica.*no está confirmada/i);
+  assert.doesNotMatch(rejected.result.respuesta, /777\/2020|artículo 999/i);
+});
+
+test("v3.4 seguridad: la discrepancia 56/57 exige explicación, identidad original y atribución correcta", async () => {
+  const docs = {
+    licencias_generales_decreto_1875_1994_modificado_153_2019: paternityReal,
+    licencias_docentes_provincial: licenseEvaluationReal,
+  };
+  const query = "Compara la licencia por maternidad del artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 57 del Decreto 1875/1994, modificado por el Decreto 153/2019";
+  const accepted = await runWithCurrentManifest(query, docs,
+    "El artículo 27 del Decreto 1092/2015 establece hasta 120 días corridos; el artículo 57 del Decreto 1875/1994 establece 10 días hábiles por nacimiento.");
+  assert.equal(accepted.result.tipo, "respuesta_ia", accepted.result.error || accepted.result.respuesta);
+  assert.equal(accepted.generated, true);
+
+  const explained = await runWithCurrentManifest(query, docs,
+    "El artículo 2 del Decreto 153/2019 ordena modificar el artículo 57 del Decreto 1875/1994. La redacción publicada lleva el encabezado «ARTICULO 56», pero esa mención describe una discrepancia de encabezado y no atribuye el beneficio al artículo 56.");
+  assert.equal(explained.result.tipo, "respuesta_ia", explained.result.error || explained.result.respuesta);
+  assert.equal(explained.generated, true);
+
+  const invalidAnswers = [
+    "El artículo 56 del Decreto 1875/1994 establece la licencia por paternidad y concede 10 días hábiles.",
+    "El artículo 57 del Decreto 1875/1994, modificado por el artículo 2 del Decreto 153/2019, establece 10 días hábiles. La redacción publicada lleva el encabezado «ARTICULO 56», pero esa mención describe una discrepancia documental y no atribuye el beneficio al artículo 56. El artículo 56 del Decreto 1875/1994 establece la licencia por paternidad y concede 10 días.",
+    "El artículo 2 del Decreto 153/2019 modifica el artículo 57 del Decreto 1875/1994. La redacción publicada del Decreto 153/2019 lleva el encabezado «ARTICULO 56», pero esa mención describe una discrepancia documental y no atribuye el beneficio al artículo 56.",
+  ];
+  const originalWarn = console.warn;
+  let diagnostic = "";
+  try {
+    console.warn = ((...args: unknown[]) => {
+      if (String(args[0]).includes("unsupported_normative_citation_rejected")) diagnostic = String(args[1] || "");
+    }) as typeof console.warn;
+    for (const answer of invalidAnswers) {
+      const before = requests.length;
+      const rejected = await runWithCurrentManifest(query, docs, answer);
+      assert.equal(requests.length, before + 1, "la validación no debe realizar una segunda llamada a Groq");
+      assert.equal(rejected.result.error, "unsupported_normative_citation_rejected");
+    }
+  } finally {
+    console.warn = originalWarn;
+  }
+  const parsedDiagnostic = JSON.parse(diagnostic);
+  assert.ok(parsedDiagnostic.unsupported_norm_article_pairs.some((pair: any) => pair.article === "56"));
+  assert.ok(parsedDiagnostic.unsupported_article_numbers.some((item: any) => item.article === "56"));
 });
 
 test("RAG v3.3 final: selección múltiple del artículo 45 reconcilia evidencia sin otra llamada", async () => {
