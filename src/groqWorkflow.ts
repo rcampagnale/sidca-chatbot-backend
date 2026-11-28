@@ -4543,6 +4543,23 @@ function buildContext(chunks: LocalChunk[]): string {
     .join("\n\n");
 }
 
+function buildLocalNormativeComparisonFallback(chunks: LocalChunk[]): string {
+  const provisions = chunks.map((chunk) => {
+    const metadata = chunk.metadata || {};
+    const originalNorm = String(metadata.documento || chunk.norma || chunk.referencia || "norma documentada");
+    const modifier = metadata.norma_modificatoria
+      ? `, modificado por el artículo ${metadata.articulo_modificatorio || ""} del ${metadata.norma_modificatoria}`
+      : "";
+    const content = buildVerbatimArticleAnswer(chunk);
+    const extractNotice = (chunk.raw as any)?.transcripcion_literal === false
+      ? "Fuente: extracto documental; no es una transcripción literal completa."
+      : "";
+    const scope = String(metadata.ambito_aplicacion || "").trim();
+    return `Artículo ${chunk.articulo} del ${originalNorm}${modifier}.\n\n${content}${extractNotice ? `\n\n${extractNotice}` : ""}${scope ? `\n\nAlcance documentado: ${scope}` : ""}`;
+  });
+  return `No pude validar la respuesta generada; presento los fragmentos documentales verificados para comparar, sin completar información faltante:\n\n${provisions.join("\n\n---\n\n")}`;
+}
+
 function buildLocalFallbackAnswer(
   chunks: LocalChunk[],
   pregunta: string,
@@ -4559,6 +4576,9 @@ function buildLocalFallbackAnswer(
     if (!relevant.length) return `No hay fragmentos documentales identificables de ${requestedNorms.map((norm) => `${norm.kind} ${norm.number}${norm.year ? `/${norm.year}` : ""}`).join(" ni ")} para respaldar esta respuesta. No se sustituirá por información de otra temática.`;
     if (requestedNorms.length > 1 && associations.length) {
       const paired = relevant.filter((chunk) => associations.some((pair) => chunkMatchesNormativeArticle(chunk, pair.norm, pair.article)));
+      if (paired.length > 1 && /\b(?:compara|comparar|comparaci[oó]n|diferencias?|entre|versus|vs)\b/i.test(normalizeText(pregunta))) {
+        return buildLocalNormativeComparisonFallback(Array.from(new Map(paired.map((chunk) => [chunk.id, chunk])).values()));
+      }
       if (paired.length) return buildLocalFallbackAnswer(paired, "");
     }
     if (relevant.length !== chunks.length) return buildLocalFallbackAnswer(relevant, pregunta);
@@ -4730,14 +4750,14 @@ function buildNormativeModificationAnswer(question: string, chunks: LocalChunk[]
     groups.set(modifier, [...(groups.get(modifier) || []), chunk]);
   }
   const sections = Array.from(groups, ([modifier, group]) => {
-    const clauses = group.map((chunk) => `el artículo ${chunk.metadata?.articulo_modificatorio || ""} de ${modifier} modifica el artículo ${chunk.articulo} de ${String(chunk.metadata?.documento || chunk.norma || "la norma de base")}, relativo a ${String(chunk.metadata?.titulo_articulo || chunk.titulo || "la materia indicada en el registro")}`);
+    const clauses = group.map((chunk) => `su artículo ${chunk.metadata?.articulo_modificatorio || ""} modifica el artículo ${chunk.articulo} del ${String(chunk.metadata?.documento || chunk.norma || "la norma de base")}, relativo a ${String(chunk.metadata?.titulo_articulo || chunk.titulo || "la materia indicada en el registro")}`);
     const scopes = Array.from(new Set(group.map((chunk) => String(chunk.metadata?.ambito_aplicacion || "").trim()).filter(Boolean)));
     const scopeText = scopes.map((scope) => `Alcance documental: ${scope}`).join("\n");
     const extractNotice = group.some((chunk) => (chunk.raw as any)?.transcripcion_literal === false)
       ? "Fuente: extracto documental; no es una transcripción literal completa."
       : "";
-    if (!asksModification && group.length === 1) return [`El artículo ${group[0].metadata?.articulo_modificatorio} de ${modifier} modifica el artículo ${group[0].articulo} de ${String(group[0].metadata?.documento || group[0].norma)}, relativo a ${String(group[0].metadata?.titulo_articulo || group[0].titulo || "la materia indicada en el registro")}.`, extractNotice, scopeText].filter(Boolean).join("\n\n");
-    return [`${modifier} modifica ${clauses.join("; y ")}.`, extractNotice, scopeText].filter(Boolean).join("\n\n");
+    if (!asksModification && group.length === 1) return [`El artículo ${group[0].metadata?.articulo_modificatorio} del ${modifier} modifica el artículo ${group[0].articulo} del ${String(group[0].metadata?.documento || group[0].norma)}, relativo a ${String(group[0].metadata?.titulo_articulo || group[0].titulo || "la materia indicada en el registro")}.`, extractNotice, scopeText].filter(Boolean).join("\n\n");
+    return [`El ${modifier} dispone las siguientes modificaciones: ${clauses.join("; y ")}.`, extractNotice, scopeText].filter(Boolean).join("\n\n");
   });
   return { answer: sections.join("\n\n"), chunks: ordered };
 }
@@ -4781,7 +4801,7 @@ function reconcileAnswerOptions(answer: string, question: string, parsed: Parsed
 
   let reconciled = answer;
   let ambiguous = false;
-  const answerClaim = /(?:^|[\s([{])([A-E])([).:\-])\s*([^;\r\n.!?]{1,220})/g;
+  const answerClaim = /(?:^|[\s([{*_`~])([A-E])([).:\-])\s*([^;\r\n.!?]{1,220})/g;
   let match: RegExpExecArray | null;
   const changes: Array<{ start: number; end: number; replacement: string }> = [];
   while ((match = answerClaim.exec(answer)) !== null) {
@@ -5518,17 +5538,23 @@ function citedArticlesAreSupported(
   const cited = extractCitedArticleRefs(respuesta);
   if (!cited.length) return true;
 
-  const available = new Set<string>();
-  for (const chunk of chunks) {
-    for (const ref of [
-      ...(chunk.articleRefs || []),
-      ...(String(chunk.articulo || "").match(/\d+/g) || []),
-    ]) {
-      available.add(String(ref));
-    }
-  }
+  const available = getAvailableArticleNumbers(chunks);
+  return cited.every((ref) => citedArticleNumberSupported(respuesta, chunks, ref, available));
+}
 
-  return cited.every((ref) => available.has(ref));
+function getAvailableArticleNumbers(chunks: LocalChunk[]): Set<string> {
+  return new Set(chunks.flatMap((chunk) => [
+    ...(chunk.articleRefs || []),
+    ...(String(chunk.articulo || "").match(/\d+/g) || []),
+  ].map(String)));
+}
+
+function citedArticleNumberSupported(answer: string, chunks: LocalChunk[], article: string, available = getAvailableArticleNumbers(chunks)): boolean {
+  const associatedPairs = extractNormArticleAssociations(answer).filter((pair) => pair.article === article);
+  if (associatedPairs.length) {
+    return associatedPairs.every((pair) => normativeArticlePairSupported(answer, chunks, pair.norm, pair.article));
+  }
+  return available.has(article);
 }
 
 function citedNormsAreSupported(answer: string, chunks: LocalChunk[]): boolean {
@@ -5542,9 +5568,57 @@ function citedNormsAreSupported(answer: string, chunks: LocalChunk[]): boolean {
 
 function citedNormArticlePairsAreSupported(answer: string, chunks: LocalChunk[]): boolean {
   const pairs = extractNormArticleAssociations(answer);
-  return pairs.every(({ norm, article }) => chunks.some((chunk) => {
-    return chunkMatchesNormativeArticle(chunk, norm, article);
-  }));
+  return pairs.every(({ norm, article }) => normativeArticlePairSupported(answer, chunks, norm, article));
+}
+
+function normativeArticlePairSupported(answer: string, chunks: LocalChunk[], norm: ReturnType<typeof parseNormativeReferences>[number], article: string): boolean {
+  return chunks.some((chunk) => chunkMatchesNormativeArticle(chunk, norm, article)
+    || (answerFramesAsDocumentedHeadingDiscrepancy(answer, article) && chunkExplainsNumberedHeadingDiscrepancy(chunk, article, norm)));
+}
+
+function chunkExplainsNumberedHeadingDiscrepancy(chunk: LocalChunk, article: string,
+  expectedOriginalNorm?: ReturnType<typeof parseNormativeReferences>[number]): boolean {
+  if (chunk.kind !== "articulo" || !chunk.metadata?.norma_modificatoria || !chunk.metadata?.articulo_modificatorio) return false;
+  const originalNorm = parseNormativeReferences(String(chunk.metadata.documento || chunk.norma || ""))[0];
+  if (!originalNorm) return false;
+  const identity = { sourceId: chunk.sourceId || chunk.filename, source: chunk.referencia,
+    norm: chunk.norma || chunk.referencia, jurisdiction: String(chunk.metadata?.jurisdiccion || ""),
+    metadata: chunk.metadata, text: chunk.text };
+  const expectedRoleNorm = expectedOriginalNorm || originalNorm;
+  if ((expectedOriginalNorm && !chunkMatchesNormativeReference(identity, expectedOriginalNorm))
+    || chunkNormativeReferenceRole(identity, expectedRoleNorm) !== "original") return false;
+  const documentedText = normalizeText(String((chunk.raw as any)?.contenido || chunk.text || ""));
+  const articlePattern = new RegExp(`(?:encabezado|redaccion publicada|discrepancia)[^.]{0,180}articulo\\s*${article}(?!\\d)`);
+  return articlePattern.test(documentedText) && /articulo\s*\d+/.test(documentedText);
+}
+
+function answerFramesAsDocumentedHeadingDiscrepancy(answer: string, article: string): boolean {
+  const normalized = normalizeText(answer);
+  const articlePattern = new RegExp(`(?:encabezado|redaccion publicada|discrepancia)[^.\\n]{0,180}articulo\\s*${article}(?!\\d)[^.\\n]{0,180}(?:no atribuye|no corresponde|no es el articulo modificado|no identifica como articulo modificado)[^.\\n]*`, "g");
+  const frames = Array.from(normalized.matchAll(articlePattern), (match) => match[0]);
+  if (!frames.length) return false;
+  const remaining = frames.reduce((text, frame) => text.replace(frame, " "), normalized);
+  return !new RegExp(`\\b(?:articulo|art)\\.?\\s*${article}(?!\\d)`).test(remaining);
+}
+
+function getUnsupportedCitationDiagnostics(answer: string, chunks: LocalChunk[]): Record<string, unknown> {
+  const availableArticles = getAvailableArticleNumbers(chunks);
+  const articleRefs = extractCitedArticleRefs(answer).filter((article) => !citedArticleNumberSupported(answer, chunks, article, availableArticles))
+    .slice(0, 8).map((article) => ({ article, reason: "article_number_not_supported_by_retrieved_context" }));
+  const norms = parseNormativeReferences(answer).filter((norm) => !chunks.some((chunk) => chunkMatchesNormativeReference({
+    sourceId: chunk.sourceId || chunk.filename, source: chunk.referencia, norm: chunk.norma || chunk.referencia,
+    jurisdiction: String(chunk.metadata?.jurisdiccion || ""), metadata: chunk.metadata, text: chunk.text,
+  }, norm))).slice(0, 8).map((norm) => ({ kind: norm.kind, qualifier: norm.qualifier || null, number: norm.number,
+    year: norm.year || null, jurisdiction: norm.jurisdiction || null, reason: "normative_identity_not_supported_by_retrieved_context" }));
+  const articlePairs = extractNormArticleAssociations(answer).filter(({ norm, article }) => !normativeArticlePairSupported(answer, chunks, norm, article))
+    .slice(0, 8).map(({ norm, article }) => ({ norm: { kind: norm.kind, qualifier: norm.qualifier || null,
+      number: norm.number, year: norm.year || null }, article, reason: "norm_article_pair_not_supported_by_retrieved_context" }));
+  return {
+    reason: "one_or_more_cited_references_failed_validation",
+    unsupported_article_numbers: articleRefs,
+    unsupported_normative_identities: norms,
+    unsupported_norm_article_pairs: articlePairs,
+  };
 }
 
 function responseCacheKey(
@@ -5939,7 +6013,7 @@ export async function runGroqWorkflow(
       const supportedNorms = citedNormsAreSupported(generacionGroq.text, chunks);
       const supportedPairs = citedNormArticlePairsAreSupported(generacionGroq.text, chunks);
       if (!supportedArticles || !supportedNorms || !supportedPairs) {
-        console.warn("[groqWorkflow] unsupported_normative_citation_rejected");
+        console.warn("[groqWorkflow] unsupported_normative_citation_rejected", JSON.stringify(getUnsupportedCitationDiagnostics(generacionGroq.text, chunks)));
         return buildOutput({
           ok: true,
           tipo: "respuesta_local",
