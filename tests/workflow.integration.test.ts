@@ -29,6 +29,10 @@ const examQuestions = JSON.parse(await readFile(new URL("./fixtures/rag-v32-oper
 const manifestV110 = JSON.parse(await readFile(new URL("./fixtures/manifest-v1.10.0-operational.json", import.meta.url), "utf8"));
 const servicesCertificatesUpdated = JSON.parse(await readFile(new URL("./fixtures/servicios-certificados-actualizado.json", import.meta.url), "utf8"));
 const paternityReal = JSON.parse(await readFile(new URL("./fixtures/decreto-153-paternidad-real.json", import.meta.url), "utf8"));
+const licenseV111Real = JSON.parse(await readFile(new URL("./fixtures/regimen-licencias-v1.11-real.json", import.meta.url), "utf8"));
+const paternityV111Real = JSON.parse(await readFile(new URL("./fixtures/decreto-153-paternidad-v1.11-real.json", import.meta.url), "utf8"));
+const manifestV111Real = JSON.parse(await readFile(new URL("./fixtures/fuentes-chatbot-v1.11-real.json", import.meta.url), "utf8"));
+const genericStructuredComparisonFixture = JSON.parse(await readFile(new URL("./fixtures/comparacion-estructurada-generica-derived.json", import.meta.url), "utf8"));
 const licenseAuthoritiesReal = JSON.parse(await readFile(new URL("./fixtures/regimen-licencias-autoridades-real.json", import.meta.url), "utf8"));
 let now = 1000;
 let contents = source;
@@ -408,6 +412,40 @@ async function runWithSources(pregunta: string, fuentes: any[], payloads: Record
   } finally {
     mockAnswer = previousAnswer;
   }
+}
+
+async function runWithStructuredV111(pregunta: string, options: {
+  includeDocente?: boolean;
+  includePaternity?: boolean;
+  docente?: unknown;
+  paternity?: unknown;
+  answer?: string;
+} = {}) {
+  now += 6 * 60_000;
+  const sources = manifestV111Real.fuentes.filter((source: any) =>
+    (source.id === "licencias_docentes_provincial" && options.includeDocente !== false)
+    || (source.id === "licencias_generales_decreto_1875_1994_modificado_153_2019" && options.includePaternity !== false))
+    .map((source: any) => ({ ...source, url: source.id === "licencias_docentes_provincial" ? "mock://regimen-v111" : "mock://paternidad-v111" }));
+  const manifestV111 = { ...manifestV111Real, fuentes: sources };
+  const payloads: Record<string, unknown> = {
+    "mock://regimen-v111": options.docente ?? licenseV111Real,
+    "mock://paternidad-v111": options.paternity ?? paternityV111Real,
+  };
+  const fetched: string[] = [];
+  const before = requests.length;
+  const previousAnswer = mockAnswer;
+  mockAnswer = options.answer ?? "La documentación no permite confirmar una comparación estructurada completa.";
+  setWorkflowTestDependencies({ now: () => now, fetchJson: async (url) => {
+    fetched.push(url);
+    if (url === "mock://manifest") return manifestV111;
+    if (url in payloads) return payloads[url];
+    throw new Error(`unexpected URL ${url}`);
+  }, groqClient: mockClient });
+  try {
+    const result = await runGroqWorkflow({ pregunta, dominio: "licencias" });
+    const prompt = requests.length > before ? requests.at(-1).messages[1].content : "";
+    return { result, groqCalls: requests.length - before, fetched, prompt };
+  } finally { mockAnswer = previousAnswer; }
 }
 
 async function runWithCurrentManifest(pregunta: string, documentsBySourceId: Record<string, unknown>, answer: string,
@@ -882,6 +920,227 @@ test("v3.4 seguridad: la discrepancia 56/57 exige explicación, identidad origin
   const parsedDiagnostic = JSON.parse(diagnostic);
   assert.ok(parsedDiagnostic.unsupported_norm_article_pairs.some((pair: any) => pair.article === "56"));
   assert.ok(parsedDiagnostic.unsupported_article_numbers.some((item: any) => item.article === "56"));
+});
+
+test("v3.5: carga JSON v1.11 real y compara localmente los artículos 27 y 57", async () => {
+  assert.equal(manifestV111Real.version, "1.11.0");
+  assert.equal(manifestV111Real.fuentes.length, 16);
+  assert.equal(manifestV111Real.fuentes.filter((source: any) => source.activo === true).length, 11);
+  assert.equal(licenseV111Real.length, 87);
+  assert.equal(paternityV111Real.length, 2);
+  const comparison = await runWithStructuredV111("Compara la licencia por maternidad del artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 57 del Decreto 1875/1994, modificado por el Decreto 153/2019.");
+  assert.equal(comparison.groqCalls, 0);
+  assert.equal(comparison.result.tipo, "respuesta_local");
+  assert.equal(comparison.result.origen, "local_rag");
+  assert.equal(comparison.result.articulos.length, 2);
+  assert.deepEqual(comparison.result.articulos.map((item: any) => String(item.articulo)).sort(), ["27", "57"]);
+  assert.match(comparison.result.respuesta, /maternidad.*artículo 27.*1092\/2015/i);
+  assert.match(comparison.result.respuesta, /paternidad.*artículo 57.*1875\/1994.*artículo 2 del Decreto Acuerdo 153\/2019/i);
+  assert.match(comparison.result.respuesta, /120 días corridos/);
+  assert.match(comparison.result.respuesta, /10 días hábiles/);
+  assert.match(comparison.result.respuesta, /artículo 27 del Decreto Acuerdo Nº 1092\/2015/);
+  assert.match(comparison.result.respuesta, /artículo 2 del Decreto Acuerdo 153\/2019/);
+  assert.doesNotMatch(comparison.result.respuesta, /artículo 56/i);
+  assert.equal(comparison.fetched.filter((url: string) => url === "mock://regimen-v111").length, 1);
+  assert.equal(comparison.fetched.filter((url: string) => url === "mock://paternidad-v111").length, 1);
+});
+
+test("v3.5: comparación temática sin numeración conserva ambas identidades y el orden solicitado", async () => {
+  const forward = await runWithStructuredV111("Compará la licencia por maternidad y la licencia por paternidad.");
+  assert.equal(forward.groqCalls, 0); assert.equal(forward.result.articulos.length, 2);
+  assert.ok(forward.result.respuesta.indexOf("maternidad — artículo 27") < forward.result.respuesta.indexOf("paternidad — artículo 57"));
+  const reverse = await runWithStructuredV111("¿Qué diferencias hay entre la licencia por paternidad y la licencia por maternidad?");
+  assert.equal(reverse.groqCalls, 0); assert.equal(reverse.result.articulos.length, 2);
+  assert.ok(reverse.result.respuesta.indexOf("paternidad — artículo 57") < reverse.result.respuesta.indexOf("maternidad — artículo 27"));
+});
+
+test("v3.5: la tabla separa plazos ordinarios, máximos, supuestos y días adicionales", async () => {
+  const comparison = await runWithStructuredV111("Compara maternidad y paternidad por nacimiento ordinario, prematuro y múltiple.");
+  assert.equal(comparison.groqCalls, 0);
+  const answer = comparison.result.respuesta;
+  assert.match(answer, /Hasta 120 días corridos/);
+  assert.match(answer, /Máximo posparto ordinario.*90 días corridos/);
+  assert.match(answer, /135 días corridos.*supervivencia del niño/i);
+  assert.match(answer, /10 días corridos adicionales.*cada alumbramiento posterior al primero/i);
+  assert.match(answer, /15 días hábiles.*plazo documentado para este supuesto; no señalado como adicional/i);
+  assert.match(answer, /Nacimiento débil congénito.*15 días hábiles/i);
+  assert.match(answer, /10 días hábiles/);
+  assert.doesNotMatch(answer, /Hasta 10 días hábiles/);
+});
+
+test("v3.5: null, condiciones, alcance, aplicación docente y fuentes quedan expresos", async () => {
+  const comparison = await runWithStructuredV111("Compara maternidad y paternidad, incluida la defunción fetal y la aplicabilidad docente.");
+  assert.equal(comparison.groqCalls, 0);
+  const answer = comparison.result.respuesta;
+  assert.match(answer, /Defunción fetal.*30 días adicionales/);
+  assert.match(answer, /Inicio.*Octavo mes de embarazo/);
+  assert.match(answer, /Documentación.*Certificado médico/);
+  assert.match(answer, /Supervivencia del niño/i);
+  assert.match(answer, /No especificado en la información documental consultada; no permite concluir que el derecho no exista/);
+  assert.match(answer, /aplicación docente.*respaldo normativo específico permanece pendiente/i);
+  assert.match(answer, /no constituye acreditación jurídica independiente/i);
+  assert.match(answer, /Ámbitos documentados:[\s\S]*docente[\s\S]*administracion_publica_provincial/i);
+  assert.match(answer, /fuentes? documentales/i);
+  assert.match(answer, /https:\/\/digesto\.catamarca\.gob\.ar\/digesto\/crearpdf\/decreto\/3678/);
+  assert.match(answer, /https:\/\/digesto\.catamarca\.gob\.ar\/decreto\/decreto_detail\/3385/);
+  assert.match(answer, /no constituyen transcripciones literales completas/i);
+  assert.doesNotMatch(answer, /artículo 56/i);
+});
+
+test("v3.5: si falta una fuente o metadata estructurada no se inventa una comparación local", async () => {
+  const question = "Compara la licencia por maternidad del artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 57 del Decreto 1875/1994, modificado por el Decreto 153/2019.";
+  const missingSource = await runWithStructuredV111(question, { includePaternity: false });
+  assert.equal(missingSource.groqCalls, 0);
+  assert.doesNotMatch(missingSource.result.respuesta, /10 días hábiles|15 días hábiles/);
+  const withoutMetadata = licenseV111Real.map((record: any) => { const copy = { ...record }; delete copy.datos_estructurados; return copy; });
+  const missingMetadata = await runWithStructuredV111(question, { docente: withoutMetadata, paternity: paternityV111Real,
+    answer: "La respuesta generada no puede comparar con fiabilidad los campos estructurados ausentes." });
+  assert.equal(missingMetadata.groqCalls, 1);
+  assert.notEqual(missingMetadata.result.tipo, "respuesta_local");
+});
+
+test("v3.5: metadatos malformados o contradictorios conservan el flujo híbrido", async () => {
+  const question = "Compara la licencia por maternidad del artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 57 del Decreto 1875/1994, modificado por el Decreto 153/2019.";
+  const malformed = structuredClone(paternityV111Real);
+  malformed.find((record: any) => Number(record.articulo) === 57).datos_estructurados.plazo_ordinario.dias = "diez";
+  const malformedResult = await runWithStructuredV111(question, { paternity: malformed,
+    answer: "No hay una comparación estructurada validada para estos documentos." });
+  assert.equal(malformedResult.groqCalls, 1);
+  assert.notEqual(malformedResult.result.tipo, "respuesta_local");
+  const contradictory = structuredClone(paternityV111Real);
+  contradictory.find((record: any) => Number(record.articulo) === 57).datos_estructurados.norma = "153/2019";
+  const contradictoryResult = await runWithStructuredV111(question, { paternity: contradictory,
+    answer: "No hay una comparación estructurada validada para estos documentos." });
+  assert.equal(contradictoryResult.groqCalls, 1);
+  assert.notEqual(contradictoryResult.result.tipo, "respuesta_local");
+});
+
+test("v3.5: rechaza valores estructurados no respaldados por el contenido normativo", async () => {
+  const question = "Compara la licencia por maternidad del artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 57 del Decreto 1875/1994, modificado por el Decreto 153/2019.";
+  const mutations = [
+    (docs: any) => { docs.docente.find((record: any) => String(record.articulo) === "27").datos_estructurados.plazo_ordinario.dias = 150; },
+    (docs: any) => { docs.docente.find((record: any) => String(record.articulo) === "27").datos_estructurados.plazo_ordinario.unidad = "habiles"; },
+    (docs: any) => { docs.paternity.find((record: any) => String(record.articulo) === "57").datos_estructurados.plazo_ordinario.dias = 20; },
+    (docs: any) => {
+      const data = docs.docente.find((record: any) => String(record.articulo) === "27").datos_estructurados;
+      data.nacimiento_multiple = { dias: 10, unidad: "corridos", condicion: "Por cada alumbramiento posterior al primero" };
+    },
+    (docs: any) => { docs.docente.find((record: any) => String(record.articulo) === "27").datos_estructurados.nacimiento_prematuro.condicion = "No requiere supervivencia del niño"; },
+    (docs: any) => { docs.docente.find((record: any) => String(record.articulo) === "27").datos_estructurados.goce_haberes = false; },
+  ];
+  for (const mutate of mutations) {
+    const docs = { docente: structuredClone(licenseV111Real), paternity: structuredClone(paternityV111Real) };
+    mutate(docs);
+    const result = await runWithStructuredV111(question, { ...docs,
+      answer: "No se puede validar una comparación local si los datos estructurados contradicen el contenido documental." });
+    assert.equal(result.groqCalls, 1, "el contenido en conflicto debe salir del comparador local y seguir el flujo híbrido");
+    assert.notEqual(result.result.tipo, "respuesta_local");
+    assert.doesNotMatch(result.result.respuesta, /Comparación documental estructurada/);
+  }
+});
+
+test("v3.5: el comparador requiere intención explícita y no presenta como completa una asociación incompleta", async () => {
+  const notAComparison = await runWithStructuredV111("¿Qué hay entre maternidad y paternidad?");
+  assert.equal(notAComparison.groqCalls, 1);
+  assert.doesNotMatch(notAComparison.result.respuesta, /Comparación documental estructurada/);
+  const attributeQuestion = await runWithStructuredV111("¿Qué plazos se documentan para maternidad y paternidad?");
+  assert.doesNotMatch(attributeQuestion.result.respuesta, /Comparación documental estructurada/);
+  const incomplete = await runWithStructuredV111("Compara maternidad del artículo 27 del Decreto 1092/2015, paternidad del artículo 57 del Decreto 1875/1994 y adopción del artículo 29 del Decreto 1092/2015.");
+  assert.doesNotMatch(incomplete.result.respuesta, /Comparación documental estructurada/);
+  assert.match(incomplete.result.respuesta, /29|adopci[oó]n|alternativas|no contiene/i);
+});
+
+test("v3.5: el plazo debe corresponder al supuesto y la unidad explícitos en la fuente", async () => {
+  const question = "Compara la licencia por maternidad del artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 57 del Decreto 1875/1994, modificado por el Decreto 153/2019.";
+  const cases = [
+    { name: "paternidad ordinaria intercambiada", mutate: (docs: any) => { docs.paternity.find((record: any) => String(record.articulo) === "57").datos_estructurados.plazo_ordinario.dias = 15; } },
+    { name: "paternidad prematura intercambiada", mutate: (docs: any) => { docs.paternity.find((record: any) => String(record.articulo) === "57").datos_estructurados.nacimiento_prematuro.dias = 10; } },
+    { name: "paternidad múltiple intercambiada", mutate: (docs: any) => { docs.paternity.find((record: any) => String(record.articulo) === "57").datos_estructurados.nacimiento_multiple.dias = 10; } },
+    { name: "unidad no explicitada", mutate: (docs: any) => {
+      const record = docs.paternity.find((item: any) => String(item.articulo) === "57");
+      record.contenido = record.contenido.replace("10 días hábiles", "10 días");
+    } },
+  ];
+  for (const current of cases) {
+    const docs = { docente: structuredClone(licenseV111Real), paternity: structuredClone(paternityV111Real) };
+    current.mutate(docs);
+    const result = await runWithStructuredV111(question, { ...docs,
+      answer: "Los datos estructurados cuestionados no deben aceptarse como hechos normativos verificados." });
+    assert.equal(result.groqCalls, 1, `${current.name}: debe conservar la ruta híbrida`);
+    assert.notEqual(result.result.tipo, "respuesta_local", current.name);
+    assert.match(result.prompt, /Síntesis documental: al agente varón/,
+      `${current.name}: el proveedor debe recibir el contenido real de la fuente para poder responder con cautela`);
+    assert.doesNotMatch(result.prompt, /plazo_ordinario|nacimiento_prematuro:|nacimiento_multiple:|nacimiento_debil_congenito:/,
+      `${current.name}: la metadata rechazada no debe enviarse a Groq como hecho documental`);
+  }
+  const validSharedTerms = await runWithStructuredV111("Compara maternidad y paternidad por nacimiento prematuro, múltiple y débil congénito.");
+  assert.equal(validSharedTerms.groqCalls, 0);
+  assert.match(validSharedTerms.result.respuesta, /Nacimiento prematuro[\s\S]*15 días hábiles/);
+  assert.match(validSharedTerms.result.respuesta, /Nacimiento múltiple[\s\S]*15 días hábiles/);
+  assert.match(validSharedTerms.result.respuesta, /Nacimiento débil congénito[\s\S]*15 días hábiles/);
+});
+
+test("v3.5: una comparación temática de tres licencias no responde solo las dos estructuradas", async () => {
+  const questions = [
+    "Compara las licencias por maternidad, paternidad y matrimonio.",
+    "Compara maternidad, paternidad y atención del grupo familiar.",
+  ];
+  for (const question of questions) {
+    const comparison = await runWithStructuredV111(question,
+      { answer: "La consulta incluye una licencia sin metadata estructurada comparable." });
+    assert.equal(comparison.groqCalls, 1, question);
+    assert.notEqual(comparison.result.tipo, "respuesta_local", question);
+    assert.doesNotMatch(comparison.result.respuesta, /Comparación documental estructurada/, question);
+  }
+});
+
+test("v3.5: no atribuye paternidad al Decreto 153/2019 ni al artículo 56", async () => {
+  const wrongModifierArticle = await runWithStructuredV111("Compara el artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 57 del Decreto 153/2019.");
+  assert.equal(wrongModifierArticle.groqCalls, 0);
+  assert.doesNotMatch(wrongModifierArticle.result.respuesta, /Comparación documental estructurada|10 días hábiles/);
+  assert.match(wrongModifierArticle.result.respuesta, /Decreto 153\/2019.*no contiene.*artículo.*57/i);
+  const wrongPaternityArticle = await runWithStructuredV111("Compara el artículo 27 del Decreto 1092/2015 con la licencia por paternidad del artículo 56 del Decreto 1875/1994.");
+  assert.equal(wrongPaternityArticle.groqCalls, 0);
+  assert.doesNotMatch(wrongPaternityArticle.result.respuesta, /Comparación documental estructurada|10 días hábiles/);
+  assert.match(wrongPaternityArticle.result.respuesta, /artículo\/s solicitado\/s: 56/i);
+});
+
+test("v3.5: el comparador reutilizable procesa otras estructuras derivadas de registros reales", async () => {
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes", url: "mock://generic-structured", activo: true }];
+  const result = await runWithSources("Compara la licencia anual y la licencia por matrimonio del régimen docente.", sources,
+    { "mock://generic-structured": genericStructuredComparisonFixture }, "No debe consultarse Groq si la estructura es suficiente.");
+  assert.equal(result.generated, false);
+  assert.equal(result.result.tipo, "respuesta_local");
+  assert.equal(result.result.articulos.length, 2);
+  assert.match(result.result.respuesta, /35 días corridos/);
+  assert.match(result.result.respuesta, /15 días corridos/);
+  assert.match(result.result.respuesta, /licencia anual ordinaria/i);
+  assert.match(result.result.respuesta, /matrimonio/i);
+});
+
+test("v3.5: una modificación de datos_estructurados invalida la respuesta cacheada", async () => {
+  const sources = [
+    { id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes", url: "mock://regimen-v111", activo: true },
+    { id: "licencias_generales_decreto_1875_1994_modificado_153_2019", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1875/1994 – artículos 36 y 57 modificados por Decreto Acuerdo Nº 153/2019", url: "mock://paternidad-v111", activo: true },
+  ];
+  const manifest = { version: "1.11.0", fuentes: sources };
+  let docente = structuredClone(licenseV111Real);
+  const paternity = structuredClone(paternityV111Real);
+  const fetchJson = async (url: string) => url === "mock://manifest" ? manifest
+    : url === "mock://regimen-v111" ? docente : url === "mock://paternidad-v111" ? paternity : [];
+  const question = "Compara el artículo 27 del Decreto 1092/2015 con el artículo 57 del Decreto 1875/1994 modificado por el Decreto 153/2019.";
+  now += 6 * 60_000;
+  setWorkflowTestDependencies({ now: () => now, fetchJson, groqClient: mockClient });
+  const first = await runGroqWorkflow({ pregunta: question, dominio: "licencias" });
+  assert.match(first.respuesta, /Octavo mes de embarazo/);
+  const calls = requests.length;
+  now += 6 * 60_000;
+  docente = structuredClone(licenseV111Real);
+  docente.find((record: any) => Number(record.articulo) === 27).datos_estructurados.inicio = "Desde el octavo mes de embarazo";
+  updateWorkflowTestDependencies({ now: () => now, fetchJson });
+  const second = await runGroqWorkflow({ pregunta: question, dominio: "licencias" });
+  assert.equal(requests.length, calls);
+  assert.match(second.respuesta, /Desde el octavo mes de embarazo/);
 });
 
 test("RAG v3.3 final: selección múltiple del artículo 45 reconcilia evidencia sin otra llamada", async () => {

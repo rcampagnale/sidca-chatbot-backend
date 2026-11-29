@@ -4691,6 +4691,424 @@ function buildDocumentedLicenseAuthorityAnswer(question: string, chunks: LocalCh
   return sections.join("\n\n");
 }
 
+type StructuredComparisonRecord = {
+  chunk: LocalChunk;
+  data: Record<string, unknown>;
+  norm: ReturnType<typeof parseNormativeReferences>[number];
+};
+
+function structuredNormMatchesReference(value: string, reference: ReturnType<typeof parseNormativeReferences>[number]): boolean {
+  const parsed = parseNormativeReferences(value);
+  if (parsed.length) return parsed.some((candidate) => normativeIdentityKey(candidate) === normativeIdentityKey(reference));
+  const numeric = value.trim().match(/^(\d[\d.]*)\s*\/\s*(\d{2,4})$/);
+  return Boolean(numeric && numeric[1].replace(/\./g, "") === reference.number.replace(/\./g, "")
+    && (!reference.year || reference.year.slice(-2) === numeric[2].slice(-2)));
+}
+
+function structuredNormSupportsReference(actual: ReturnType<typeof parseNormativeReferences>[number], requested: ReturnType<typeof parseNormativeReferences>[number]): boolean {
+  return actual.kind === requested.kind && actual.number.replace(/\./g, "") === requested.number.replace(/\./g, "")
+    && (!requested.year || actual.year === requested.year)
+    && (!requested.qualifier || actual.qualifier === requested.qualifier)
+    && (!requested.jurisdiction || normalizeText(actual.jurisdiction || "") === normalizeText(requested.jurisdiction));
+}
+
+function isValidStructuredComparisonValue(value: unknown): boolean {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every(isValidStructuredComparisonValue);
+  if (typeof value !== "object") return false;
+  const object = value as Record<string, unknown>;
+  const hasDays = Object.prototype.hasOwnProperty.call(object, "dias");
+  const hasAdditionalDays = Object.prototype.hasOwnProperty.call(object, "dias_adicionales");
+  if (hasDays || hasAdditionalDays) {
+    if (hasDays === hasAdditionalDays) return false;
+    const days = object[hasDays ? "dias" : "dias_adicionales"];
+    if (typeof days !== "number" || !Number.isFinite(days) || days < 0) return false;
+    if (object.unidad !== undefined && (typeof object.unidad !== "string"
+      || !["corridos", "habiles", "hábiles", "laborables"].includes(object.unidad.toLowerCase()))) return false;
+    if (object.hasta !== undefined && typeof object.hasta !== "boolean") return false;
+    if (object.condicion !== undefined && typeof object.condicion !== "string") return false;
+    if (hasAdditionalDays && object.hasta === true) return false;
+  }
+  return Object.values(object).every(isValidStructuredComparisonValue);
+}
+
+function normalizeStructuredEvidence(value: string): string {
+  return (value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9.!?;:\n\s]/g, " ").replace(/[ \t]+/g, " ");
+}
+
+function structuredEvidenceTermsPresent(value: string, evidence: string): boolean {
+  const ignored = new Set(["para", "desde", "hasta", "cada", "tambien", "segun", "cuando", "dentro", "sobre", "caso", "casos", "esta", "este", "entre", "por", "del", "de", "la", "el", "las", "los", "un", "una", "y", "o", "al"]);
+  const terms = normalizeText(value).split(/\s+/).filter((term) => term.length > 3 && !ignored.has(term));
+  const evidenceTerms = normalizeText(evidence).split(/\s+/);
+  return terms.length > 0 && terms.every((term) => evidenceTerms.some((candidate) => {
+    if (candidate === term) return true;
+    // Permit inflectional endings (e.g. «suman» / «sumarán») without
+    // accepting merely related or partially matching normative terms.
+    if (candidate.length < 5 || term.length < 5) return false;
+    let commonPrefixLength = 0;
+    while (commonPrefixLength < candidate.length && commonPrefixLength < term.length
+      && candidate[commonPrefixLength] === term[commonPrefixLength]) commonPrefixLength += 1;
+    return commonPrefixLength >= 4;
+  }));
+}
+
+function structuredDurationEvidenceIsSupported(value: Record<string, unknown>, fieldPath: string[], evidence: string,
+  siblingValues: Record<string, unknown>): boolean {
+  const isAdditional = Object.prototype.hasOwnProperty.call(value, "dias_adicionales");
+  const days = Number(value[isAdditional ? "dias_adicionales" : "dias"]);
+  const unit = normalizeText(String(value.unidad || ""));
+  const normalizedEvidence = normalizeStructuredEvidence(evidence);
+  const pattern = new RegExp(`\\b${days}\\b\\s*\\)?\\s*dias?\\b(?:\\s+(corridos|habiles|laborables))?`, "g");
+  const mentions = Array.from(normalizedEvidence.matchAll(pattern));
+  if (!mentions.length) return false;
+  const genericCaseTerms = new Set(["nacimiento", "plazo", "ordinario", "maximo", "posparto", "dias", "adicionales", "licencia"]);
+  const caseTerms = (key: string) => normalizeText(key.replace(/[_-]+/g, " ")).split(/\s+/)
+    .filter((term) => term.length > 4 && !genericCaseTerms.has(term));
+  const fieldKey = fieldPath.at(-1) || "";
+  const targetCaseTerms = caseTerms(fieldKey);
+  const siblingCaseTerms = Object.entries(siblingValues)
+    .filter(([key, sibling]) => key !== fieldKey && sibling && typeof sibling === "object" && !Array.isArray(sibling)
+      && (Object.prototype.hasOwnProperty.call(sibling, "dias") || Object.prototype.hasOwnProperty.call(sibling, "dias_adicionales")))
+    .flatMap(([key]) => caseTerms(key));
+  const hasAdditionalCue = /\b(?:adicion|amplia|sum|agrega|increment|por cada)\w*/;
+  const hasUpperBoundCue = /\b(?:hasta|exceder|maximo)\b/;
+  const compatibleMention = mentions.find((mention) => {
+    const actualUnit = normalizeText(mention[1] || "");
+    const start = mention.index || 0;
+    const clauseStart = Math.max(normalizedEvidence.lastIndexOf(".", start), normalizedEvidence.lastIndexOf(";", start), normalizedEvidence.lastIndexOf("!", start), normalizedEvidence.lastIndexOf("?", start), normalizedEvidence.lastIndexOf("\n", start)) + 1;
+    const afterNumber = start + mention[0].length;
+    const delimiters = [".", ";", "!", "?", "\n"].map((separator) => normalizedEvidence.indexOf(separator, afterNumber)).filter((index) => index >= 0);
+    const clauseEnd = delimiters.length ? Math.min(...delimiters) : normalizedEvidence.length;
+    const clause = normalizedEvidence.slice(clauseStart, clauseEnd);
+    const beforeNumber = normalizedEvidence.slice(clauseStart, start + mention[0].length);
+    const unitBlockStart = Math.max(normalizedEvidence.lastIndexOf(";", start), normalizedEvidence.lastIndexOf("\n", start)) + 1;
+    const unitBlockDelimiters = [";", "\n"].map((separator) => normalizedEvidence.indexOf(separator, afterNumber)).filter((index) => index >= 0);
+    const unitBlockEnd = unitBlockDelimiters.length ? Math.min(...unitBlockDelimiters) : normalizedEvidence.length;
+    const contextualUnits = Array.from(new Set(Array.from(normalizedEvidence.slice(unitBlockStart, unitBlockEnd).matchAll(/\b(corridos|habiles|laborables)\b/g), (match) => match[1])));
+    const contextualUnit = contextualUnits.length === 1 ? contextualUnits[0] : "";
+    if (unit && (actualUnit || contextualUnit) !== unit) return false;
+    const clauseTerms = new Set(clause.match(/[a-z0-9]+/g) || []);
+    if (targetCaseTerms.length && !targetCaseTerms.every((term) => clauseTerms.has(term))) return false;
+    if (!targetCaseTerms.length && siblingCaseTerms.some((term) => clauseTerms.has(term))) return false;
+    const hasAdditional = hasAdditionalCue.test(clause);
+    if (isAdditional !== hasAdditional) return false;
+    if (fieldPath.includes("nacimiento_multiple") && !isAdditional && hasAdditional) return false;
+    if (value.hasta === true && !hasUpperBoundCue.test(beforeNumber)) return false;
+    if (value.hasta === false && hasUpperBoundCue.test(beforeNumber)) return false;
+    return true;
+  });
+  return Boolean(compatibleMention);
+}
+
+function structuredDocumentEvidenceIsSupported(chunk: LocalChunk, data: Record<string, unknown>): boolean {
+  const raw = chunk.raw as Record<string, unknown>;
+  const content = String(raw.contenido || "");
+  if (!content.trim()) return false;
+  const title = String(raw.titulo_articulo || raw.titulo || chunk.titulo || "");
+  const evidence = `${content}\n${title}\n${chunk.referencia}`;
+  const type = String(data.tipo_licencia || data.tipo || "").replace(/[_-]+/g, " ");
+  if (type && !structuredEvidenceTermsPresent(type, evidence)) return false;
+  if (typeof data.ambito === "string" && !structuredEvidenceTermsPresent(data.ambito.replace(/[_-]+/g, " "), evidence)) return false;
+  if (typeof data.inicio === "string" && !structuredEvidenceTermsPresent(data.inicio, evidence)) return false;
+  if (data.documentacion !== undefined) {
+    const documents = Array.isArray(data.documentacion) ? data.documentacion : [data.documentacion];
+    if (!documents.every((item) => typeof item === "string" && structuredEvidenceTermsPresent(item, evidence))) return false;
+  }
+  if (data.goce_haberes !== undefined) {
+    const normalizedEvidence = normalizeText(evidence);
+    if (data.goce_haberes === true && !/goce.{0,24}haberes|haberes.{0,24}goce/.test(normalizedEvidence)) return false;
+    if (data.goce_haberes === false && !/sin goce|sin percepcion/.test(normalizedEvidence)) return false;
+    if (typeof data.goce_haberes === "string" && !structuredEvidenceTermsPresent(data.goce_haberes, evidence)) return false;
+  }
+  const applicability = data.aplicabilidad_docente;
+  if (applicability && typeof applicability === "object" && !Array.isArray(applicability)) {
+    const details = applicability as Record<string, unknown>;
+    const institutionalNote = String(raw.nota_institucional || "");
+    if (details.confirmacion_institucional === true && !/confirma|confirmacion/i.test(institutionalNote)) return false;
+    if (String(details.respaldo_normativo_especifico || "").toLowerCase() === "pendiente"
+      && !/respaldo normativo especifico.{0,40}pendiente/i.test(normalizeText(institutionalNote))) return false;
+  }
+
+  const inspect = (value: unknown, path: string[] = [], siblingValues: Record<string, unknown> = data): boolean => {
+    if (Array.isArray(value)) return value.every((item, index) => inspect(item, [...path, String(index)], siblingValues));
+    if (!value || typeof value !== "object") {
+      const key = path.at(-1) || "";
+      if (key === "condicion" && typeof value === "string") return structuredEvidenceTermsPresent(value, content);
+      return true;
+    }
+    const object = value as Record<string, unknown>;
+    const hasDays = Object.prototype.hasOwnProperty.call(object, "dias");
+    const hasAdditionalDays = Object.prototype.hasOwnProperty.call(object, "dias_adicionales");
+    if ((hasDays || hasAdditionalDays) && !structuredDurationEvidenceIsSupported(object, path, content, siblingValues)) return false;
+    if (typeof object.condicion === "string") {
+      const condition = normalizeText(object.condicion);
+      const conditionIsNegative = /\b(?:no|sin|excepto|salvo)\b/.test(condition);
+      const source = normalizeStructuredEvidence(content);
+      const conditionTerms = condition.split(/\s+/).filter((term) => term.length > 4 && !["tambien", "cuando", "cada", "casos", "primero"].includes(term));
+      const matchingSourceClause = source.split(/[.!?;\n]+/).map((clause) => ({ clause,
+        overlap: conditionTerms.filter((term) => clause.includes(term)).length,
+      })).sort((left, right) => right.overlap - left.overlap)[0];
+      if (matchingSourceClause?.overlap && conditionIsNegative !== /\b(?:no|sin|excepto|salvo)\b/.test(matchingSourceClause.clause)) return false;
+    }
+    return Object.entries(object).every(([key, item]) => inspect(item, [...path, key], object));
+  };
+  return inspect(data);
+}
+
+function structuredComparisonRecord(chunk: LocalChunk): StructuredComparisonRecord | null {
+  if (chunk.kind !== "articulo" || !chunk.raw || typeof chunk.raw !== "object") return null;
+  const raw = chunk.raw as Record<string, unknown>;
+  const value = raw.datos_estructurados;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const data = value as Record<string, unknown>;
+  const article = String(data.articulo ?? "").trim();
+  if (!/^\d+[a-z]?$/i.test(article) || article !== String(chunk.articulo || "").trim()) return null;
+  const numericNorm = String(data.norma ?? "").trim().match(/^(\d[\d.]*)\s*\/\s*(\d{2,4})$/);
+  const declaredNorms = parseNormativeReferences(String(data.norma || ""));
+  const documentNorms = parseNormativeReferences([
+    chunk.metadata?.documento,
+    chunk.norma,
+    chunk.referencia,
+  ].filter(Boolean).join(" "));
+  const matchingNorms = Array.from(new Map((numericNorm
+    ? documentNorms.filter((norm) => norm.number.replace(/\./g, "") === numericNorm[1].replace(/\./g, "")
+      && (!norm.year || norm.year.slice(-2) === numericNorm[2].slice(-2)))
+    : documentNorms.filter((norm) => declaredNorms.some((declared) => normativeIdentityKey(declared) === normativeIdentityKey(norm))))
+    .map((norm) => [normativeIdentityKey(norm), norm])).values());
+  if (matchingNorms.length !== 1) return null;
+  const norm = matchingNorms[0];
+  const identity = { sourceId: chunk.sourceId || chunk.filename, source: chunk.referencia, norm: chunk.norma || chunk.referencia,
+    jurisdiction: String(chunk.metadata?.jurisdiccion || ""), metadata: chunk.metadata, text: chunk.text };
+  const role = chunkNormativeReferenceRole(identity, norm);
+  if (!chunkMatchesNormativeReference(identity, norm) || (role && role !== "original")) return null;
+
+  const modifier = String(data.norma_modificatoria ?? "").trim();
+  const metadataModifier = String(chunk.metadata?.norma_modificatoria ?? "").trim();
+  const modifierArticle = String(data.articulo_modificatorio ?? "").trim();
+  const metadataModifierArticle = String(chunk.metadata?.articulo_modificatorio ?? "").trim();
+  if ((modifier || metadataModifier) && (!modifier || !metadataModifier || modifierArticle !== metadataModifierArticle
+    || !parseNormativeReferences(metadataModifier).some((candidate) => structuredNormMatchesReference(modifier, candidate)))) return null;
+  if (!isValidStructuredComparisonValue(data) || !structuredDocumentEvidenceIsSupported(chunk, data)) return null;
+  return { chunk, data, norm };
+}
+
+function stripUnverifiedStructuredDataFromChunks(chunks: LocalChunk[]): LocalChunk[] {
+  return chunks.map((chunk) => {
+    if (!chunk.raw || typeof chunk.raw !== "object") return chunk;
+    const raw = chunk.raw as Record<string, unknown>;
+    if (!raw.datos_estructurados || typeof raw.datos_estructurados !== "object" || structuredComparisonRecord(chunk)) return chunk;
+    const safeRaw = { ...raw };
+    delete safeRaw.datos_estructurados;
+    return { ...chunk, text: cleanArticleTextByArticle(chunk.articulo, objectToText(safeRaw)) };
+  });
+}
+
+function containsUnaccountedComparisonTopic(question: string, chunks: LocalChunk[], selected: StructuredComparisonRecord[]): boolean {
+  const excluded = new Set([
+    "compara", "comparar", "comparacion", "comparando", "diferencia", "diferencias", "contrasta", "contrastar", "contraste", "versus",
+    "licencia", "licencias", "maternidad", "paternidad", "docente", "docentes", "regimen", "ambito", "aplicabilidad",
+    "articulo", "articulos", "decreto", "acuerdo", "ley", "provincial", "nacional", "administracion", "publica",
+    "para", "desde", "hasta", "cada", "tambien", "segun", "cuando", "dentro", "sobre", "caso", "casos", "esta", "este", "entre", "por", "del", "de", "la", "el", "las", "los", "un", "una", "y", "o", "al", "con", "sin", "que", "cual", "son", "las", "una", "uno", "incluida", "incluido", "incluidas", "incluidos",
+  ]);
+  const queryTerms = normalizeText(question).split(/\s+/).filter((term) => term.length > 4 && !excluded.has(term));
+  const selectedIds = new Set(selected.map((record) => record.chunk.id));
+  const coveredByStructuredFields = new Set<string>();
+  const collect = (value: unknown) => {
+    if (Array.isArray(value)) { value.forEach(collect); return; }
+    if (!value || typeof value !== "object") return;
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      normalizeText(key.replace(/[_-]+/g, " ")).split(/\s+/).forEach((term) => coveredByStructuredFields.add(term));
+      if (typeof item === "string") normalizeText(item).split(/\s+/).forEach((term) => coveredByStructuredFields.add(term));
+      else collect(item);
+    }
+  };
+  selected.forEach((record) => collect(record.data));
+  const unselectedText = chunks.filter((chunk) => !selectedIds.has(chunk.id))
+    .map((chunk) => normalizeText(String((chunk.raw as any)?.contenido || chunk.text || "")));
+  return queryTerms.some((term) => !coveredByStructuredFields.has(term)
+    && unselectedText.some((text) => text.split(/\s+/).includes(term)));
+}
+
+function structuredTopicTerms(record: StructuredComparisonRecord): string[] {
+  const type = String(record.data.tipo_licencia || record.data.tipo || "").replace(/[_-]+/g, " ");
+  const title = String(record.chunk.titulo || record.chunk.descripcion || "");
+  const generic = new Set(["licencia", "licencias", "por", "del", "de", "la", "el", "docente", "docentes", "provincial", "ordinaria"]);
+  return Array.from(new Set(normalizeText(`${type} ${title}`).split(/\s+/).filter((term) => term.length > 3 && !generic.has(term))));
+}
+
+function formatStructuredComparisonValue(value: unknown, fieldKey = ""): string {
+  if (value === null) return "No especificado en la información documental consultada; no permite concluir que el derecho no exista.";
+  if (typeof value === "boolean") return fieldKey === "goce_haberes" ? value ? "Sí, con goce de haberes" : "No, sin goce de haberes" : value ? "Sí" : "No";
+  if (typeof value === "string") {
+    const normalized = normalizeText(value.replace(/[_-]+/g, " "));
+    if (fieldKey === "ambito") {
+      if (normalized === "administracion publica provincial") return "Administración Pública Provincial";
+      if (normalized === "docente") return "Régimen docente";
+    }
+    if (fieldKey === "goce_haberes") {
+      if (normalized === "integro") return "Sí, íntegro";
+      if (normalized === "remunerada") return "Sí, remunerada";
+    }
+    return value.replace(/[_-]+/g, " ");
+  }
+  if (typeof value === "number") return String(value);
+  if (Array.isArray(value)) return value.map((item) => formatStructuredComparisonValue(item)).join("; ");
+  if (!value || typeof value !== "object") return "No especificado";
+
+  const object = value as Record<string, unknown>;
+  const unit = String(object.unidad || "").toLowerCase();
+  const unitLabel = unit === "corridos" ? "días corridos" : unit === "habiles" || unit === "hábiles" ? "días hábiles" : unit ? `días ${unit}` : "días";
+  let summary = "";
+  if (typeof object.dias_adicionales === "number") summary = `${object.dias_adicionales} ${unitLabel} adicionales`;
+  else if (typeof object.dias === "number") summary = `${object.hasta === true ? "Hasta " : ""}${object.dias} ${unitLabel}`;
+  if (summary && !object.dias_adicionales && ["nacimiento_prematuro", "nacimiento_multiple", "nacimiento_debil_congenito"].includes(fieldKey)) {
+    summary += " (plazo documentado para este supuesto; no señalado como adicional)";
+  }
+  const details = Object.entries(object)
+    .filter(([key]) => !["dias", "dias_adicionales", "unidad", "hasta"].includes(key))
+    .map(([key, item]) => `${structuredComparisonLabel(key)}: ${formatStructuredComparisonValue(item, key)}`);
+  if (summary && details.length) return `${summary} (${details.join("; ")})`;
+  if (summary) return summary;
+  return details.length ? details.join("; ") : "No especificado";
+}
+
+function structuredComparisonLabel(key: string): string {
+  const labels: Record<string, string> = {
+    ambito: "Ámbito",
+    plazo_ordinario: "Plazo ordinario",
+    inicio: "Inicio",
+    maximo_posparto_ordinario: "Máximo posparto ordinario",
+    nacimiento_prematuro: "Nacimiento prematuro",
+    nacimiento_multiple: "Nacimiento múltiple",
+    nacimiento_debil_congenito: "Nacimiento débil congénito",
+    defuncion_fetal: "Defunción fetal",
+    fallecimiento_hijo: "Fallecimiento del hijo",
+    goce_haberes: "Goce de haberes",
+    documentacion: "Documentación",
+    condicion: "Condición",
+    confirmacion_institucional: "Confirmación institucional",
+    respaldo_normativo_especifico: "Respaldo normativo específico",
+  };
+  return labels[key] || key.replace(/_/g, " ").replace(/(^|\s)\S/g, (letter) => letter.toUpperCase());
+}
+
+function escapeStructuredMarkdownCell(value: string): string {
+  return value.replace(/\r?\n/g, "<br>").replace(/\|/g, "\\|");
+}
+
+function structuredRecordHasModifier(record: StructuredComparisonRecord, requested: ReturnType<typeof parseNormativeReferences>[number]): boolean {
+  const declaredModifiers = parseNormativeReferences(String(record.chunk.metadata?.norma_modificatoria || ""));
+  return declaredModifiers.some((modifier) => structuredNormSupportsReference(modifier, requested));
+}
+
+function buildStructuredDocumentComparison(question: string, chunks: LocalChunk[], parsedQuestion: ParsedQuestion): { answer: string; chunks: LocalChunk[] } | null {
+  const normalizedQuestion = normalizeText(question);
+  if (parsedQuestion.options.length || !/\b(?:compara|comparar|comparacion|comparando|diferencias?|contrasta|contrastar|contraste|versus|vs)\b/.test(normalizedQuestion)) return null;
+  if (/\b(?:autoridad|funcionario|otorgante|interviniente|responsable)\b|\bquien\s+(?:otorga|autoriza|interviene)\b/.test(normalizedQuestion)) return null;
+  if (/\b(?:exclu\w*|excepto|salvo|sin incluir|no compares?|no consideres?|ninguna de las|tampoco)\b/.test(normalizedQuestion)) return null;
+  const candidates = chunks.map(structuredComparisonRecord).filter((record): record is StructuredComparisonRecord => Boolean(record));
+  if (candidates.length < 2) return null;
+
+  const associations = extractNormArticleAssociations(question);
+  const requestedArticles = extractArticleNumbersFromQuery(question);
+  if (requestedArticles.length && requestedArticles.length !== associations.length) return null;
+  const requestedNorms = Array.from(new Map(parseNormativeReferences(question).map((norm) => [normativeIdentityKey(norm), norm])).values());
+  let selected: StructuredComparisonRecord[] = [];
+  if (associations.length >= 2) {
+    const originalRecords: StructuredComparisonRecord[] = [];
+    const accountedNorms = new Set<string>();
+    for (const { norm, article } of associations) {
+      const pairRecords = candidates.filter((record) =>
+      structuredNormSupportsReference(record.norm, norm)
+      && record.chunk.articulo === article
+        && chunkMatchesNormativeArticle(record.chunk, norm, article));
+      if (pairRecords.length === 1) {
+        originalRecords.push(pairRecords[0]);
+        accountedNorms.add(normativeIdentityKey(norm));
+        continue;
+      }
+      const validModifierReference = isNormReferencedAsModifier(question, norm)
+        && candidates.some((record) => record.data.articulo_modificatorio !== undefined
+          && String(record.data.articulo_modificatorio) === article && structuredRecordHasModifier(record, norm));
+      if (pairRecords.length || !validModifierReference) return null;
+      accountedNorms.add(normativeIdentityKey(norm));
+    }
+    selected = Array.from(new Map(originalRecords.map((record) => [record.chunk.id, record])).values());
+    if (selected.length < 2) return null;
+    for (const norm of requestedNorms) {
+      const isOriginal = selected.some((record) => structuredNormSupportsReference(record.norm, norm));
+      const isDeclaredModifier = isNormReferencedAsModifier(question, norm)
+        && selected.some((record) => structuredRecordHasModifier(record, norm));
+      if (!isOriginal && !isDeclaredModifier && !accountedNorms.has(normativeIdentityKey(norm))) return null;
+    }
+  } else {
+    if (requestedArticles.length) return null;
+    const topical = candidates.map((record) => {
+      const terms = structuredTopicTerms(record);
+      const matchingTerms = terms.filter((term) => normalizedQuestion.includes(term));
+      const firstMention = matchingTerms.reduce((index, term) => Math.min(index, normalizedQuestion.indexOf(term)), Number.MAX_SAFE_INTEGER);
+      return { record, firstMention, matchesTopic: matchingTerms.length > 0,
+        matchesNorm: !requestedNorms.length || requestedNorms.some((norm) => structuredNormSupportsReference(record.norm, norm)) };
+    }).filter((candidate) => candidate.matchesTopic && candidate.matchesNorm)
+      .sort((left, right) => left.firstMention - right.firstMention)
+      .map((candidate) => candidate.record);
+    if (topical.length !== 2) return null;
+    selected = topical;
+    if (containsUnaccountedComparisonTopic(question, chunks, selected)) return null;
+    if (requestedNorms.some((norm) => !selected.some((record) => structuredNormSupportsReference(record.norm, norm)
+      || isNormReferencedAsModifier(question, norm) && structuredRecordHasModifier(record, norm)))) return null;
+  }
+
+  const selectedTopics = selected.flatMap((record) => structuredTopicTerms(record));
+  if (selectedTopics.some((term) => new RegExp(`\\b(?:no|sin)\\s+(?:la\\s+|el\\s+)?${term}\\b`).test(normalizedQuestion))) return null;
+
+  selected = Array.from(new Map(selected.map((record) => [record.chunk.id, record])).values());
+  if (selected.length < 2) return null;
+  const columns = selected.map((record) => {
+    const type = String(record.data.tipo_licencia || record.data.tipo || record.chunk.titulo || "Registro documental");
+    const normType = record.norm.kind === "decreto"
+      ? `Decreto${record.norm.qualifier === "acuerdo" ? " Acuerdo" : ""}`
+      : record.norm.kind === "ley" ? "Ley" : "Resolución";
+    const modifier = record.data.norma_modificatoria
+      ? `, modificado por el artículo ${String(record.data.articulo_modificatorio || "")} del ${String((record.chunk.raw as any)?.norma_modificatoria || `Decreto ${String(record.data.norma_modificatoria)}`)}`
+      : "";
+    return `${type} — artículo ${record.data.articulo} del ${normType} Nº ${record.norm.number}/${record.norm.year}${modifier}`;
+  });
+  const excludedKeys = new Set(["tipo_licencia", "tipo", "articulo", "norma", "norma_modificatoria", "articulo_modificatorio", "fuente_url", "aplicabilidad_docente"]);
+  const keys = Array.from(new Set(selected.flatMap((record) => Object.keys(record.data).filter((key) => !excludedKeys.has(key)))));
+  const rows = keys.map((key) => `| ${escapeStructuredMarkdownCell(structuredComparisonLabel(key))} | ${selected.map((record) =>
+    escapeStructuredMarkdownCell(Object.prototype.hasOwnProperty.call(record.data, key)
+      ? formatStructuredComparisonValue(record.data[key], key) : "No informado en este registro")).join(" | ")} |`);
+  const safeColumns = columns.map(escapeStructuredMarkdownCell);
+  const table = [`| Campo | ${safeColumns.join(" | ")} |`, `| --- | ${safeColumns.map(() => "---").join(" | ")} |`, ...rows].join("\n");
+  const scopes = selected.map((record, index) => `- ${columns[index]}: ${String(record.data.ambito || "ámbito no informado")}.`);
+  const institutionalNotes = selected.flatMap((record) => {
+    const applicability = record.data.aplicabilidad_docente;
+    if (!applicability || typeof applicability !== "object") return [];
+    const value = applicability as Record<string, unknown>;
+    if (value.confirmacion_institucional !== true || String(value.respaldo_normativo_especifico || "").toLowerCase() !== "pendiente") return [];
+    const rawNote = String((record.chunk.raw as any)?.nota_institucional || "").trim();
+    return [rawNote || "La confirmación institucional no acredita por sí sola el respaldo normativo específico, que permanece pendiente."];
+  });
+  const links = selected.map((record, index) => {
+    const url = String(record.data.fuente_url || (record.chunk.raw as any)?.fuente_url || "").trim();
+    const reference = columns[index] || record.chunk.referencia;
+    return url ? `- [${reference}](${url})` : `- ${reference}`;
+  });
+  const extractNotice = selected.some((record) => (record.chunk.raw as any)?.transcripcion_literal === false)
+    ? "Los registros marcados como extracto no constituyen transcripciones literales completas."
+    : "";
+  const answer = ["Comparación documental estructurada:", table,
+    "Ámbitos documentados:\n" + scopes.join("\n"),
+    ...institutionalNotes.map((note) => `Nota institucional y documental: ${note}`),
+    extractNotice,
+    `Fuentes documentales:\n${links.join("\n")}`,
+  ].filter(Boolean).join("\n\n");
+  return { answer, chunks: selected.map((record) => record.chunk) };
+}
+
 function buildPaternityAnswer(question: string, chunks: LocalChunk[], parsedQuestion?: ParsedQuestion): { answer: string; chunk: LocalChunk } | null {
   if (!isSimplePaternityAnswerQuery(question)) return null;
   const target = chunks.find((chunk) => chunk.dominio === "licencias" && chunk.kind === "articulo"
@@ -5797,7 +6215,7 @@ export async function runGroqWorkflow(
 
   let localDocumentsLoaded = false;
   try {
-    const documentos = await loadLocalChunks();
+    const documentos = stripUnverifiedStructuredDataFromChunks(await loadLocalChunks());
     localDocumentsLoaded = true;
     const corpusLimitation = explicitNormativeCorpusLimitation(intentQuestionEffective, documentos);
     if (corpusLimitation) return buildOutput({ ok: true, tipo: "sin_resultados", origen: "local_rag", dominio,
@@ -5808,6 +6226,22 @@ export async function runGroqWorkflow(
 
     if (cachedResponse) {
       return cachedResponse;
+    }
+
+    const corpusStructuredComparison = buildStructuredDocumentComparison(questionIntent, documentos, parsedQuestion);
+    if (corpusStructuredComparison) {
+      const answer = corpusStructuredComparison.answer;
+      if (!citedArticlesAreSupported(answer, corpusStructuredComparison.chunks)
+        || !citedNormsAreSupported(answer, corpusStructuredComparison.chunks)
+        || !citedNormArticlePairsAreSupported(answer, corpusStructuredComparison.chunks)) {
+        console.warn("[groqWorkflow] structured_comparison_citation_rejected",
+          JSON.stringify(getUnsupportedCitationDiagnostics(answer, corpusStructuredComparison.chunks)));
+      } else {
+      const response = buildOutput({ ok: true, tipo: "respuesta_local", origen: "local_rag", dominio,
+          consulta: input.pregunta, respuesta: answer, chunks: corpusStructuredComparison.chunks });
+      if (useResponseCache) setCachedResponse(cacheKey, response);
+      return response;
+      }
     }
 
     const isComplexRetrieval = isComplexRetrievalQuery(intentQuestionEffective);
