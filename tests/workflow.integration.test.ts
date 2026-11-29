@@ -292,8 +292,8 @@ test("regresión: consulta temática de artículo resuelve el régimen de licenc
     : licenciaRegression, groqClient:mockClient });
   const before = requests.length;
   const result = await runGroqWorkflow({ pregunta:"¿Qué establece el artículo 16 del régimen de licencias docentes?" });
-  assert.equal(requests.length, before + 1); assert.notEqual(result.tipo, "aclaracion");
-  assert.match(requests.at(-1).messages[1].content, /Artículo\/s: 16/); assert.match(requests.at(-1).messages[1].content, /veinticinco \(25\) días corridos/); assert.match(requests.at(-1).messages[1].content, /Artículo\/s: 17/);
+  assert.equal(requests.length, before); assert.notEqual(result.tipo, "aclaracion"); assert.equal(result.origen, "local_rag");
+  assert.match(result.respuesta, /ART[IÍ]CULO 16/); assert.match(result.respuesta, /veinticinco \(25\) días corridos/);
 });
 
 test("regresión: advertencia del artículo 32 no bloquea artículo completo del Decreto-Ley 3387", async () => {
@@ -376,7 +376,10 @@ test("Caso 24: contexto por solicitud resuelve seguimiento y nueva norma prevale
   now+=6*60_000; setWorkflowTestDependencies({now:()=>now,fetchJson:async(url)=>url==="mock://manifest"?manifestValue:url==="mock://mob"?source:ley26058,groqClient:mockClient});
   const first=await runGroqWorkflow({pregunta:"¿Qué establece el Decreto Acuerdo 533/2021 sobre la movilidad docente?"});
   const before=requests.length; const follow=await runGroqWorkflow({pregunta:"¿Y qué establece el artículo 6?",contextoConversacional:"Decreto Acuerdo 533/2021, movilidad docente"});
-  assert.equal(follow.dominio,"coberturas"); assert.ok(follow.articulos.some((a)=>String(a.articulo).includes("6"))); assert.match(requests[before].messages[1].content,/Decreto Acuerdo 533\/2021/);
+  assert.equal(follow.dominio,"coberturas"); assert.ok(follow.articulos.some((a)=>String(a.articulo).includes("6"))); assert.equal(requests.length,before); assert.equal(follow.origen,"local_rag");
+  assert.ok(follow.referencias.some((reference)=>/533\/2021/.test(reference)));
+  assert.match(follow.respuesta,/primer docente suplente/i); assert.match(follow.respuesta,/baja del interino o titular suplido/i);
+  assert.doesNotMatch(follow.respuesta,/artículo 5|trámite adicional|requisito no documentado/i);
   const switched=await runGroqWorkflow({pregunta:"¿Y el artículo 6 de la Ley 26.058?",contextoConversacional:"Decreto Acuerdo 533/2021"});
   assert.equal(switched.dominio,"educacion_tecnico_profesional"); assert.ok(switched.referencias.some((r)=>r.includes("26.058"))); assert.notEqual(first.dominio,switched.dominio);
 });
@@ -568,12 +571,12 @@ test("v3.2: una fuente activa no disponible se distingue de una fuente ausente o
   assert.equal(requests.length, before); assert.match(result.respuesta, /fuente está activa, pero no pudo descargarse temporalmente/i);
 });
 
-test("v3.2: consulta temática inequívoca resuelve artículo 16 sin pedir tipo de norma", async () => {
+test("v3.6: solicitud directa temática resuelve artículo 16 de licencias sin pedir tipo de norma ni usar Groq", async () => {
   const fuentes = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes", url: "mock://articulo-16-tematico", activo: true }];
   const outcome = await runWithSources("¿Qué establece el artículo 16 del régimen de licencias docentes?", fuentes,
     { "mock://articulo-16-tematico": licenciaRegression }, "El artículo 16 regula el corto tratamiento.");
-  assert.equal(outcome.result.dominio, "licencias"); assert.equal(outcome.generated, true);
-  assert.match(outcome.prompt, /Artículo\/s: 16/); assert.match(outcome.prompt, /veinticinco \(25\) días corridos/);
+  assert.equal(outcome.result.dominio, "licencias"); assert.equal(outcome.generated, false);
+  assert.equal(outcome.result.origen, "local_rag"); assert.match(outcome.result.respuesta, /ART[IÍ]CULO 16/); assert.match(outcome.result.respuesta, /veinticinco \(25\) días corridos/);
   assert.notEqual(outcome.result.tipo, "aclaracion");
 });
 
@@ -586,7 +589,8 @@ test("v3.2: el filtro de plazo de licencias médicas exige evento de designació
 
   const broad = await runWithSources("¿Qué establece el artículo 20 del régimen sobre licencia médica para quien ocupa un cargo docente?", fuentes,
     { "mock://licencia-medica-evento": sourceWithMedicalRules }, "El artículo 20 regula la licencia por largo tratamiento.");
-  assert.equal(broad.generated, true, broad.result.respuesta); assert.match(broad.prompt, /Artículo\/s: 20/);
+  assert.equal(broad.generated, false, broad.result.respuesta); assert.equal(broad.result.origen, "local_rag");
+  assert.match(broad.result.respuesta, /ART[IÍ]CULO 20/); assert.match(broad.result.respuesta, /seis \(6\) meses/);
 });
 
 test("v3.2: autoridades se informan solo desde registros documentales, por campo", async () => {
@@ -1299,10 +1303,10 @@ test("auditoría final RAG v3.1: pregunta operativa exacta del artículo 6 del D
   assert.doesNotMatch(outcome.result.respuesta, /presentar un trámite|iniciar una solicitud|requisito adicional/i);
 });
 
-test("auditoría final RAG v3.1: artículo 6 determinista no intercepta otro artículo de Decreto 533", async () => {
+test("v3.6: un artículo distinto del artículo 6 también se transcribe por coincidencia documental exacta", async () => {
   const fuentes = [{ id: "movilidad_docente_decreto_533", dominio: "coberturas", referencia: "Decreto Acuerdo 533/2021 Catamarca", url: "mock://mobility-non-art6", activo: true }];
   const outcome = await runWithSources("¿Qué establece el artículo 5 del Decreto 533/2021?", fuentes, { "mock://mobility-non-art6": decreto533 }, "La respuesta del artículo 5 no debe sustituirse por el artículo 6.");
-  assert.equal(outcome.generated, true); assert.match(outcome.prompt, /ART[IÍ]CULO 5/); assert.doesNotMatch(outcome.result.respuesta, /primer docente suplente/);
+  assert.equal(outcome.generated, false); assert.match(outcome.result.respuesta, /ART[IÍ]CULO 5/); assert.doesNotMatch(outcome.result.respuesta, /primer docente suplente/);
 });
 
 test("auditoría final RAG v3.1: artículo 6 de otra norma no activa la regla del Decreto 533", async () => {
@@ -1328,6 +1332,184 @@ test("v3 auditoría: una norma explícita ajena no hereda artículos inferidos d
   const fuentes = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url: "mock://licencias-explicit-mismatch", activo: true }];
   const outcome = await runWithSources("¿Qué establece la Ley Provincial 5381, artículo 52, sobre razones particulares?", fuentes, { "mock://licencias-explicit-mismatch": licenseParticulars }, "No hay texto aplicable.");
   assert.equal(outcome.generated, false); assert.doesNotMatch(outcome.result.respuesta, /ART[IÍ]CULO 52/); assert.doesNotMatch(outcome.result.respuesta, /DOS \(2\) días/);
+});
+
+test("v3.6: artículos 16, 22 y 48 se transcriben desde el documento activo sin consultar Groq", async () => {
+  const fuente = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes", url: "mock://licencias-v36-literal", activo: true }];
+  const cases = [
+    ["Transcribe el artículo 16 del Decreto Acuerdo 1092/2015", "16"],
+    ["Transcribí el artículo 48 del Decreto 1092/2015", "48"],
+    ["Transcribe el artículo 22 del Decreto Acuerdo 1092/2015 sobre renovación de licencia por largo tratamiento", "22"],
+    ["Copiame el texto del artículo 22 del Decreto 1092/2015", "22"],
+    ["MOSTRAME el artículo 22 del Decreto 1092/2015", "22"],
+    ["¿Qué dispone el artículo 22 del Decreto 1092/2015?", "22"],
+    ["Dame el texto completo del artículo 22 del Decreto 1092/2015", "22"],
+    ["Transcripción del artículo 22 del Decreto 1092/2015", "22"],
+    ["Qué establece el artículo 22 del Decreto 1092/2015", "22"],
+    ["Qué dice el artículo 22 del Decreto 1092/2015", "22"],
+  ];
+  for (const [question, article] of cases) {
+    const before = requests.length;
+    const outcome = await runWithSources(question, fuente, { "mock://licencias-v36-literal": licenseV111Real }, "Groq no debe recibir transcripciones normativas directas.");
+    assert.equal(outcome.generated, false, question); assert.equal(requests.length, before, question);
+    assert.equal(outcome.result.ok, true); assert.equal(outcome.result.origen, "local_rag");
+    assert.match(outcome.result.respuesta, new RegExp(`ART[IÍ]CULO ${article}`));
+    const original = licenseV111Real.find((item: any) => String(item.articulo).match(/\d+/)?.[0] === article);
+    assert.ok(original, `fixture real del artículo ${article}`);
+    const articleBody = original.contenido.split(/\n_{5,}/)[0].trim();
+    assert.ok(outcome.result.respuesta.includes(articleBody));
+  }
+});
+
+test("v3.6: una referencia normativa explícita resuelve un artículo de otra fuente activa", async () => {
+  const fuente = [{ id: "estatuto_docente_ley_3122", dominio: "estatuto", referencia: "Ley Provincial 3122 – Estatuto Docente", url: "mock://ley-3122-v36", activo: true }];
+  const outcome = await runWithSources("Transcribime el artículo 6 de la Ley Provincial 3122", fuente,
+    { "mock://ley-3122-v36": estatutoRegression }, "No debe consultarse Groq.");
+  assert.equal(outcome.generated, false); assert.equal(outcome.result.origen, "local_rag");
+  assert.match(outcome.result.respuesta, /ART[IÍ]CULO 6/); assert.match(outcome.result.respuesta, /Ley Provincial 3122/);
+});
+
+test("v3.6: una transcripción sin norma con artículos homónimos solicita aclaración", async () => {
+  const fuentes = [
+    { id: "movilidad_docente_decreto_533", dominio: "coberturas", referencia: "Decreto Acuerdo 533/2021 Catamarca", url: "mock://ambiguedad-v36-decreto", activo: true },
+    { id: "estatuto_docente_ley_3122", dominio: "estatuto", referencia: "Ley Provincial 3122 – Estatuto Docente", url: "mock://ambiguedad-v36-ley", activo: true },
+  ];
+  const outcome = await runWithSources("Transcribe el artículo 6", fuentes,
+    { "mock://ambiguedad-v36-decreto": decreto533, "mock://ambiguedad-v36-ley": estatutoRegression }, "No debe consultarse Groq.");
+  assert.equal(outcome.generated, false); assert.equal(outcome.result.tipo, "aclaracion");
+  assert.match(outcome.result.respuesta, /varias normas documentales con artículos de igual numeración/i);
+});
+
+test("v3.6: texto agrupado aísla el artículo solicitado y excluye los contiguos", async () => {
+  const fuente = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url: "mock://articulos-agrupados-v36", activo: true }];
+  const grouped = [{ articulo: 21, contenido: "[ARTÍCULO 20°] TEXTO PREVIO AJENO.\n\n[ARTÍCULO 21°]\nTEXTO ÍNTEGRO SOLICITADO.\n\n[ARTÍCULO 22°] TEXTO POSTERIOR AJENO." }];
+  const outcome = await runWithSources("Dame el texto literal del artículo 21 del Decreto 1092/2015", fuente,
+    { "mock://articulos-agrupados-v36": grouped }, "No debe consultarse Groq.");
+  assert.equal(outcome.generated, false); assert.match(outcome.result.respuesta, /TEXTO ÍNTEGRO SOLICITADO/);
+  assert.doesNotMatch(outcome.result.respuesta, /TEXTO PREVIO AJENO|TEXTO POSTERIOR AJENO/);
+});
+
+test("v3.6: referencias internas se recuperan como artículos independientes solo para consultas interpretativas", async () => {
+  const fuente = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url: "mock://licencias-xref-v36", activo: true }];
+  const outcome = await runWithSources("Explicá qué condición aplica cuando el docente se reintegra según el artículo 22 del Decreto 1092/2015", fuente,
+    { "mock://licencias-xref-v36": licenseV111Real }, "El artículo 22 indica que, agotado el término máximo del artículo 20, deben transcurrir cinco años para una nueva licencia.");
+  assert.equal(outcome.generated, true); assert.match(outcome.prompt, /ART[IÍ]CULO 22/); assert.match(outcome.prompt, /ART[IÍ]CULO 20/);
+  assert.equal((outcome.prompt.match(/Artículo\/s: 20/g) || []).length, 1, "el artículo cruzado independiente no debe duplicarse en el contexto");
+  assert.match(outcome.result.respuesta, /cinco años/);
+});
+
+test("v3.6: una referencia cruzada no respalda una afirmación separada si su artículo falta del corpus", async () => {
+  const fuente = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url: "mock://licencias-xref-no-target-v36", activo: true }];
+  const only22 = licenseV111Real.filter((item: any) => String(item.articulo) === "22");
+  const outcome = await runWithSources("Explicá qué condición aplica cuando el docente se reintegra según el artículo 22 del Decreto 1092/2015", fuente,
+    { "mock://licencias-xref-no-target-v36": only22 }, "El artículo 20 establece un plazo general de 36 meses.");
+  assert.equal(outcome.generated, true); assert.equal(outcome.result.origen, "local_rag_fallback");
+  assert.doesNotMatch(outcome.result.respuesta, /36 meses/); assert.equal(outcome.result.error, "unsupported_normative_citation_rejected");
+});
+
+test("v3.6: una afirmación numérica falsa del artículo interno se rechaza aunque ese artículo esté disponible", async () => {
+  const fuente = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url: "mock://licencias-xref-false-claim-v36", activo: true }];
+  const outcome = await runWithSources("Explicá qué condición aplica cuando el docente se reintegra según el artículo 22 del Decreto 1092/2015", fuente,
+    { "mock://licencias-xref-false-claim-v36": licenseV111Real }, "El artículo 20 del Decreto 1092/2015 establece un plazo de 36 meses.");
+  assert.equal(outcome.generated, true); assert.match(outcome.prompt, /ART[IÍ]CULO 20/);
+  assert.equal(outcome.result.origen, "local_rag_fallback"); assert.equal(outcome.result.error, "unsupported_normative_citation_rejected");
+  assert.doesNotMatch(outcome.result.respuesta, /36 meses/);
+});
+
+test("v3.6: una pregunta sobre aplicación al caso no se convierte en transcripción literal", async () => {
+  const fuente = [{ id: "estatuto_docente_ley_3122", dominio: "estatuto", referencia: "Ley Provincial 3122", url: "mock://interpretacion-v36", activo: true }];
+  const before = requests.length;
+  const outcome = await runWithSources("¿Qué efectos tiene para mi caso el artículo 6 de la Ley Provincial 3122?", fuente,
+    { "mock://interpretacion-v36": estatutoRegression }, "El artículo 6 reconoce estabilidad en el cargo y remuneración justa.");
+  assert.equal(outcome.generated, true); assert.equal(requests.length, before + 1);
+  assert.equal(outcome.result.origen, "groq_rag"); assert.match(outcome.prompt, /ART[IÍ]CULO 6/);
+});
+
+test("v3.6 complementaria: cantidades de licencias se validan por norma, artículo, unidad y condición", async () => {
+  const fuente = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes", url: "mock://v36-cantidades-contextuales", activo: true }];
+  const pregunta22 = "Explicá las condiciones para una nueva licencia al agotarse el plazo máximo del artículo 22 del Decreto 1092/2015";
+  const answerCases = [
+    "El artículo 22 del Decreto 1092/2015 establece que la renovación procede después de tres (3) años tras agotarse el plazo máximo.",
+    "El artículo 22 del Decreto 1092/2015 establece que la renovación procede después de cinco meses tras agotarse el plazo máximo.",
+    "El artículo 22 del Decreto 1092/2015 establece que la renovación procede después de treinta años tras agotarse el plazo máximo.",
+    "El artículo 20 del Decreto 1092/2015 establece un plazo de treinta y seis meses.",
+    "El artículo 22 del Decreto 1092/2015 establece tres años tras agotarse el plazo máximo. La licencia discontinua puede renovarse después de cinco años sin uso.",
+    "El artículo 22 del Decreto 1092/2015 establece tres años con uso entre períodos discontinuos.",
+    "El artículo 22 del Decreto 1092/2015 establece el plazo de cinco años. La nueva licencia procede a los tres años de agotado el término máximo.",
+    "El artículo 20 del Decreto 1092/2015 establece que deben transcurrir cinco años después del reintegro para pedir una nueva licencia.",
+    "El artículo 22 del Decreto 1092/2015 establece que deben transcurrir cinco años para una nueva licencia, mientras que el artículo 20 del Decreto 1092/2015 establece cinco años tras el reintegro.",
+  ];
+  for (const answer of answerCases) {
+    const before = requests.length;
+    const outcome = await runWithSources(pregunta22, fuente, { "mock://v36-cantidades-contextuales": licenseV111Real }, answer);
+    assert.equal(requests.length, before + 1, answer);
+    assert.equal(outcome.result.error, "unsupported_normative_citation_rejected", answer);
+    assert.doesNotMatch(outcome.result.respuesta, /tres \(3\) años tras agotarse el plazo máximo|cinco meses|treinta años|treinta y seis meses/i);
+  }
+
+  const valid = await runWithSources(pregunta22, fuente, { "mock://v36-cantidades-contextuales": licenseV111Real },
+    "El artículo 22 del Decreto 1092/2015 dispone que, agotado el término máximo, deben transcurrir cinco años para una nueva licencia. Para períodos discontinuos, deben pasar tres años sin uso entre períodos.");
+  assert.equal(valid.result.tipo, "respuesta_ia", valid.result.error || valid.result.respuesta);
+  assert.equal(valid.result.origen, "groq_rag");
+});
+
+test("v3.6 complementaria: una cantidad del caso del usuario no se confunde con el plazo normativo", async () => {
+  const fuente = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015", url: "mock://v36-caso-cantidad", activo: true }];
+  const pregunta = "¿Qué establece el artículo 22 del Decreto 1092/2015 si ya utilicé toda mi licencia y me reincorporé hace dos años?";
+  const answer = "El artículo 22 del Decreto 1092/2015 indica que, agotado el término máximo, deben transcurrir cinco años para una nueva licencia. En tu caso, mencionás que pasaron dos años desde la reincorporación; ese lapso es menor al requerido por la norma.";
+  const outcome = await runWithSources(pregunta, fuente, { "mock://v36-caso-cantidad": licenseV111Real }, answer);
+  assert.equal(outcome.generated, true); assert.equal(outcome.result.origen, "groq_rag");
+  assert.doesNotMatch(outcome.result.respuesta, /^Decreto Acuerdo.*\n\n\[ART[IÍ]CULO 22/s);
+});
+
+test("v3.6 complementaria: una referencia normativa parcial con mismo número y distinto año aclara", async () => {
+  const sources = [
+    { id: "movilidad_docente_decreto_533", dominio: "coberturas", referencia: "Decreto Acuerdo 533/2021 Catamarca", url: "mock://v36-year-2021", activo: true },
+    { id: "movilidad_docente_decreto_533_otro", dominio: "coberturas", referencia: "Decreto Acuerdo 533/2019 Catamarca", url: "mock://v36-year-2019", activo: true },
+  ];
+  const alternateYear = structuredClone(decreto533).map((item: any) => ({ ...item,
+    documento: String(item.documento || "").replace(/533\/2021/g, "533/2019"),
+    fuente: String(item.fuente || "").replace(/533\/2021/g, "533/2019"),
+  }));
+  const outcome = await runWithSources("Transcribe el artículo 6 del Decreto 533", sources,
+    { "mock://v36-year-2021": decreto533, "mock://v36-year-2019": alternateYear }, "No debe consultarse Groq.");
+  assert.equal(outcome.generated, false); assert.equal(outcome.result.tipo, "aclaracion");
+  assert.match(outcome.result.respuesta, /533\/2021/); assert.match(outcome.result.respuesta, /533\/2019/);
+});
+
+test("v3.6 complementaria: el fetch cruzado no agrega un artículo marcado como histórico o truncado", async () => {
+  const fuente = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url: "mock://v36-xref-controls", activo: true }];
+  const article22 = licenseV111Real.find((item: any) => String(item.articulo) === "22");
+  const article20 = licenseV111Real.find((item: any) => String(item.articulo) === "20");
+  assert.ok(article22); assert.ok(article20);
+  for (const control of [
+    { actualizacion: { estado: "derogado" } },
+    { control_documental: { contenido: "El artículo 20 está truncado; el texto es incompleto." } },
+  ]) {
+    const target = { ...structuredClone(article20), ...control };
+    const outcome = await runWithSources("Explicá la condición para una nueva licencia al reintegrarse según el artículo 22 del Decreto 1092/2015", fuente,
+      { "mock://v36-xref-controls": [article22, target] },
+      "El artículo 22 indica que, agotado el término máximo, deben transcurrir cinco años antes de una nueva licencia.");
+    assert.equal(outcome.generated, true); assert.match(outcome.prompt, /Artículo\/s: 22/);
+    assert.doesNotMatch(outcome.prompt, /Artículo\/s: 20/);
+    assert.equal(outcome.result.tipo, "respuesta_ia", outcome.result.error || outcome.result.respuesta);
+  }
+});
+
+test("v3.6 complementaria: artículos homónimos de jurisdicciones distintas no se seleccionan arbitrariamente", async () => {
+  const sources = [
+    { id: "movilidad_docente_decreto_533", dominio: "coberturas", referencia: "Decreto Acuerdo 533/2021 Catamarca", url: "mock://v36-jur-catamarca", activo: true },
+    { id: "movilidad_docente_decreto_533_jurisdiccion", dominio: "coberturas", referencia: "Decreto Acuerdo 533/2021 Provincia de Jujuy", url: "mock://v36-jur-jujuy", activo: true },
+  ];
+  const alternateJurisdiction = structuredClone(decreto533).map((item: any) => ({ ...item,
+    documento: String(item.documento || "").replace(/Catamarca/g, "Jujuy"),
+    fuente: String(item.fuente || "").replace(/Catamarca/g, "Jujuy"),
+    jurisdiccion: "Jujuy",
+  }));
+  const outcome = await runWithSources("Transcribe el artículo 6 del Decreto Acuerdo 533/2021", sources,
+    { "mock://v36-jur-catamarca": decreto533, "mock://v36-jur-jujuy": alternateJurisdiction }, "No debe consultarse Groq.");
+  assert.equal(outcome.generated, false); assert.equal(outcome.result.tipo, "aclaracion");
+  assert.match(outcome.result.respuesta, /Catamarca/i); assert.match(outcome.result.respuesta, /Jujuy/i);
 });
 
 test("v3: nomenclador solicita precisión si hay más de una jornada compatible", async () => {
@@ -1498,12 +1680,12 @@ test("v3 auditoría: una POF se incluye solo si se solicita y aporta el registro
   assert.match(result.respuesta, /Horas reloj semanales: 35/); assert.match(result.respuesta, /Jornada: Extendida/);
 });
 
-test("v3: consulta explicativa de artículo llega a Groq con el artículo aislado", async () => {
+test("v3.6: petición directa 'qué establece' reproduce el artículo de una norma activa sin Groq", async () => {
   const before = requests.length;
   const sources = [{ id: "estatuto_docente_provincial", dominio: "estatuto", referencia: "Ley Provincial 3122 Catamarca", url: "mock://statute-local", activo: true }];
   setWorkflowTestDependencies({ now: () => now, fetchJson: async (url) => url === "mock://manifest" ? { version: "direct-article", fuentes: sources } : estatutoRegression, groqClient: mockClient });
   const result = await runGroqWorkflow({ pregunta: "¿Qué establece el artículo 6 de la Ley Provincial 3122?", dominio: "estatuto" });
-  assert.equal(requests.length, before + 1); assert.equal(result.origen, "groq_rag"); assert.match(requests.at(-1).messages[1].content, /ART[IÍ]CULO 6/); assert.match(requests.at(-1).messages[1].content, /estabilidad en el cargo/i); assert.doesNotMatch(requests.at(-1).messages[1].content, /ART[IÍ]CULO 7/); assert.ok(result.referencias.some((reference) => reference.includes("3122")));
+  assert.equal(requests.length, before); assert.equal(result.origen, "local_rag"); assert.match(result.respuesta, /ART[IÍ]CULO 6/); assert.match(result.respuesta, /estabilidad en el cargo/i); assert.doesNotMatch(result.respuesta, /ART[IÍ]CULO 7/); assert.ok(result.referencias.some((reference) => reference.includes("3122")));
 });
 
 test("auditoría final: literal aísla el artículo intermedio y conserva encabezados duplicados del mismo artículo", async () => {

@@ -2588,6 +2588,27 @@ function extractArticleNumbersFromQuery(pregunta: string): string[] {
   return Array.from(results);
 }
 
+function isComplexNormativeQuery(question: string, parsed?: ParsedQuestion): boolean {
+  const text = normalizeText(question);
+  return Boolean(parsed?.options.length)
+    || extractArticleNumbersFromQuery(question).length !== 1
+    || /\b(?:compara|comparar|comparacion|comparando|diferencias?|contrasta|contrastar|contraste|versus|vs|calcula|calcular|cuantos?|cuantas?|autoridad|funcionario|otorgante|interviniente|responsable|incisos?|apartados?)\b/.test(text)
+    || /\b(?:en mi caso|para mi situacion|situacion concreta|caso particular|me corresponde|puedo solicitar|debo presentar|como se aplica|aplicacion al caso|interpretacion|que significa|que requisitos|requisitos aplicables|si ya|utilic\w*|reincorpor\w*|hace\s+\d+|una vez|despues de|agot\w*)\b/.test(text);
+}
+
+function isDirectNormativeTextRequest(question: string, parsed?: ParsedQuestion): boolean {
+  if (isComplexNormativeQuery(question, parsed)) return false;
+  const text = normalizeText(question);
+  const textualVerb = /\b(?:transcrib(?:e|i|ime|ir|irme|irlo|irla)|transcripcion|copi(?:a|ame|ar|arme)|texto\s+(?:literal|completo)|que\s+(?:dice|establece|dispone)|mostrame|dame\s+(?:el\s+)?(?:texto|contenido)|dame\s+(?:el\s+)?articulo)\b/.test(text);
+  return textualVerb && extractArticleNumbersFromQuery(question).length === 1;
+}
+
+function isNormativeInterpretationRequest(question: string): boolean {
+  const text = normalizeText(question);
+  return /\b(?:interpreta|interpretar|interpretacion|significa|implica|aplica|aplicacion|efecto|alcance|me corresponde|puedo|debo|en mi caso|si soy|si tengo|si ya|utilic\w*|reincorpor\w*|hace\s+\d+|una vez|despues de|agot\w*|cuando se|requisitos|condiciones|calcula|cuantos?|cuantas?)\b/.test(text)
+    && !isDirectNormativeTextRequest(question);
+}
+
 type NormArticleAssociation = { norm: ReturnType<typeof parseNormativeReferences>[number]; article: string };
 
 function normativeIdentityKey(norm: ReturnType<typeof parseNormativeReferences>[number]): string {
@@ -4635,18 +4656,40 @@ function buildLocalFallbackAnswer(
   ].join("\n\n");
 }
 
-function buildVerbatimArticleAnswer(chunk: LocalChunk): string {
-  let content = getObjectField(chunk.raw, ["contenido", "content", "texto", "text"]) || chunk.text;
-  const requestedArticle = String(chunk.articulo || "").match(/\d+/)?.[0];
+function extractVerbatimArticleContent(chunk: LocalChunk, requestedArticle: string): string | null {
+  const content = getObjectField(chunk.raw, ["contenido", "content", "texto", "text"]);
+  if (!content?.trim()) return null;
   const headings = Array.from(content.matchAll(/^[\t ]*\[?ART[IÍ]CULO[\t ]*(\d+)(?=\D|$)[^\n]*/gim));
-  const firstHeadingIndex = headings.findIndex((heading) => !requestedArticle || heading[1] === requestedArticle);
-  if (firstHeadingIndex >= 0) {
+  let isolated = content;
+  if (headings.length) {
+    const firstHeadingIndex = headings.findIndex((heading) => heading[1] === requestedArticle);
+    if (firstHeadingIndex < 0) return null;
     const firstHeading = headings[firstHeadingIndex];
     const nextHeading = headings.slice(firstHeadingIndex + 1).find((heading) => heading[1] !== requestedArticle);
     const startIndex = firstHeading.index ?? 0;
     const endIndex = nextHeading?.index ?? content.length;
-    content = content.slice(startIndex, endIndex).trim();
+    isolated = content.slice(startIndex, endIndex).trim();
+  } else {
+    const declaredArticles = new Set((chunk.articleRefs || []).map((article) => String(article).match(/\d+/)?.[0]).filter(Boolean));
+    if (!declaredArticles.has(requestedArticle) || declaredArticles.size !== 1) return null;
   }
+  const trailingLines = isolated.split(/\r?\n/);
+  const finalLine = trailingLines.at(-1)?.trim() || "";
+  const separatorBeforeFinal = trailingLines.length > 1 && /^_{5,}$/.test(trailingLines.at(-2)?.trim() || "");
+  const normalizedFinal = normalizeText(finalLine);
+  const nextSectionHeading = separatorBeforeFinal
+    || normalizedFinal === "superposicion de horarios"
+    || (requestedArticle === "45" && normalizedFinal === "para acompanar al conyuge concubino");
+  if (finalLine && nextSectionHeading) {
+    trailingLines.splice(separatorBeforeFinal ? -2 : -1);
+    isolated = trailingLines.join("\n").trimEnd();
+  }
+  return isolated.trim() || null;
+}
+
+function buildVerbatimArticleAnswer(chunk: LocalChunk, requestedArticle = String(chunk.articulo || "").match(/\d+/)?.[0] || ""): string {
+  let content = extractVerbatimArticleContent(chunk, requestedArticle);
+  if (!content) content = getObjectField(chunk.raw, ["contenido", "content", "texto", "text"]) || chunk.text;
   const trailingLines = content.split(/\r?\n/);
   const finalLine = trailingLines.at(-1)?.trim() || "";
   const separatorBeforeFinal = trailingLines.length > 1 && /^_{5,}$/.test(trailingLines.at(-2)?.trim() || "");
@@ -4656,6 +4699,146 @@ function buildVerbatimArticleAnswer(chunk: LocalChunk): string {
     content = trailingLines.join("\n").trimEnd();
   }
   return `${chunk.referencia}\n\n${content}`.trim();
+}
+
+function localChunkNormativeRole(chunk: LocalChunk, norm: ReturnType<typeof parseNormativeReferences>[number]) {
+  return chunkNormativeReferenceRole({ sourceId: chunk.sourceId || chunk.filename, source: chunk.referencia,
+    norm: chunk.norma || chunk.referencia, jurisdiction: String(chunk.metadata?.jurisdiccion || ""),
+    metadata: chunk.metadata, text: chunk.text }, norm);
+}
+
+function primaryNormativeIdentity(chunk: LocalChunk): ReturnType<typeof parseNormativeReferences>[number] | null {
+  const identities = [chunk.metadata?.documento, chunk.metadata?.documento_normativo, chunk.metadata?.norma_original,
+    chunk.norma, chunk.referencia].filter((value): value is string => typeof value === "string" && Boolean(value));
+  const parsed = identities.flatMap((identity) => parseNormativeReferences(identity));
+  const originals = parsed.filter((norm) => localChunkNormativeRole(chunk, norm) === "original");
+  const unspecified = parsed.filter((norm) => localChunkNormativeRole(chunk, norm) === "unspecified");
+  const selected = originals.find((norm) => norm.jurisdiction) || originals[0]
+    || unspecified.find((norm) => norm.jurisdiction) || unspecified[0] || null;
+  const metadataJurisdiction = String(chunk.metadata?.jurisdiccion || "").trim();
+  return selected && !selected.jurisdiction && metadataJurisdiction
+    ? { ...selected, jurisdiction: normalizeText(metadataJurisdiction) }
+    : selected;
+}
+
+function exactArticleControlNotice(chunk: LocalChunk, article: string): { tipo: string; respuesta: string } | null {
+  const metadata = chunk.metadata || {};
+  const control = metadata.control_documental && typeof metadata.control_documental === "object"
+    ? metadata.control_documental as Record<string, unknown> : {};
+  const controlText = normalizeText(String(control.contenido || control.observaciones || ""));
+  const missingArticles = Array.isArray(control.articulos_faltantes) ? control.articulos_faltantes.map((value) => String(value).replace(/\D/g, "")) : [];
+  const sourceLabel = `${chunk.norma || chunk.referencia} artículo ${article}`;
+  if (missingArticles.includes(article)) return { tipo: "sin_resultados", respuesta: `${sourceLabel}: el control de integridad documental indica que el artículo no está disponible. No voy a completar ni reconstruir su texto por inferencia.` };
+  const targetPattern = new RegExp(`\\bart(?:i|í)culo\\s*${article}(?!\\d)`);
+  if (targetPattern.test(controlText) && /truncad|incomplet|fragment/.test(controlText)) {
+    return { tipo: "sin_resultados", respuesta: `${sourceLabel}: el control documental advierte que el texto está truncado o incompleto. No puedo reconstruir el contenido faltante ni presentarlo como íntegro.` };
+  }
+  const update = metadata.actualizacion && typeof metadata.actualizacion === "object"
+    ? metadata.actualizacion as Record<string, unknown> : {};
+  const status = normalizeText(String(update.estado || metadata.estado_vigencia || ""));
+  if (/derogad|sustituid|historico|historica|no citar como texto vigente/.test(status)) {
+    const norma = String(update.norma || "").trim();
+    const summary = String(update.resumen_no_literal || "").trim();
+    return { tipo: "sin_resultados", respuesta: `El artículo solicitado se conserva como texto histórico y figura como ${status}. No corresponde transcribirlo como norma vigente.${norma ? ` La fuente atribuye la actualización a ${norma}.` : ""}${summary ? ` La fuente ofrece un resumen de actualización, no una transcripción oficial: ${summary}` : ""}` };
+  }
+  return null;
+}
+
+function exactArticleStatusWarning(chunk: LocalChunk): string {
+  const status = String(chunk.metadata?.estado_vigencia || "").trim();
+  if (!status || !/(?:no verificada|no cotejad|no se verific|vigencia.*pendiente)/i.test(status)) return "";
+  return `Advertencia documental de vigencia: ${status}`;
+}
+
+type ExactArticleResolution = { tipo: string; respuesta: string; chunks: LocalChunk[] };
+
+function resolveDirectNormativeTextRequest(question: string, domain: DominioBackend, chunks: LocalChunk[], parsed?: ParsedQuestion): ExactArticleResolution | null {
+  const articles = extractArticleNumbersFromQuery(question);
+  if (!isDirectNormativeTextRequest(question, parsed) || articles.length !== 1) return null;
+  const article = articles[0];
+  const requestedNorms = Array.from(new Map(parseNormativeReferences(question).map((norm) => [normativeIdentityKey(norm), norm])).values());
+  const primaryRequestedNorms = requestedNorms.filter((norm) => !isNormReferencedAsModifier(question, norm));
+  const isPrimaryChunk = (chunk: LocalChunk) => chunk.kind === "articulo" && !chunk.metadata?.norma_modificatoria && articleMatches(chunk, article)
+    && (primaryRequestedNorms.length
+      ? primaryRequestedNorms.some((norm) => chunkMatchesNormativeArticle(chunk, norm, article)
+        && ["original", "unspecified"].includes(String(localChunkNormativeRole(chunk, norm))))
+      : chunk.dominio === domain || domain === "general" || String(chunk.metadata?.dominio || "") === domain);
+  const candidates = chunks.filter(isPrimaryChunk);
+  if (!candidates.length) {
+    return null;
+  }
+
+  const identities = new Map<string, LocalChunk[]>();
+  for (const chunk of candidates) {
+    const norm = primaryNormativeIdentity(chunk);
+    const key = norm ? normativeIdentityKey(norm) : `${chunk.sourceId || chunk.filename}|${chunk.referencia}`;
+    identities.set(key, [...(identities.get(key) || []), chunk]);
+  }
+  if (identities.size > 1) {
+    const alternatives = Array.from(identities.values()).map((group) => {
+      const norm = primaryNormativeIdentity(group[0]);
+      const jurisdiction = String(group[0].metadata?.jurisdiccion || norm?.jurisdiction || "").trim();
+      return norm ? (jurisdiction
+        ? `${jurisdiction}: ${norm.kind}${norm.qualifier === "acuerdo" ? " acuerdo" : ""} ${norm.number}${norm.year ? `/${norm.year}` : ""}`
+        : group[0].referencia || `${norm.kind}${norm.qualifier === "acuerdo" ? " acuerdo" : ""} ${norm.number}${norm.year ? `/${norm.year}` : ""}`)
+        : group[0].referencia;
+    });
+    return { tipo: "aclaracion", respuesta: `Hay más de una normativa activa con un artículo ${article}. Indicá cuál querés transcribir: ${Array.from(new Set(alternatives)).join("; ")}.`, chunks: [] };
+  }
+  const sameIdentityCandidates = Array.from(identities.values())[0] || [];
+  const contentByChunk = sameIdentityCandidates.map((chunk) => ({ chunk,
+    content: getObjectField(chunk.raw, ["contenido", "content", "texto", "text"]) || "" }));
+  const distinctContents = Array.from(new Set(contentByChunk.map(({ content }) => content)));
+  if (distinctContents.length > 1) {
+    return { tipo: "aclaracion", respuesta: `La fuente activa contiene más de un registro principal diferente para el artículo ${article} de la misma identidad normativa. No seleccionaré una versión arbitrariamente; hace falta precisar el documento o su versión.`, chunks: [] };
+  }
+  const chunk = sameIdentityCandidates[0];
+  const controlNotice = exactArticleControlNotice(chunk, article);
+  if (controlNotice) return { ...controlNotice, chunks: [chunk] };
+  const raw = chunk.raw && typeof chunk.raw === "object" ? chunk.raw as Record<string, unknown> : {};
+  const rawContent = getObjectField(raw, ["contenido", "content", "texto", "text"]) || "";
+  if (raw.transcripcion_literal === false || /^\s*(?:\[art[ií]culo[^\]]*\]\s*)?(?:s[ií]ntesis documental|extracto documental)\s*:/i.test(rawContent)) {
+    return { tipo: "sin_resultados", respuesta: `La fuente activa del artículo ${article} está marcada como extracto o síntesis y no contiene una transcripción literal completa. No voy a reconstruir el texto faltante.`, chunks: [chunk] };
+  }
+  const content = extractVerbatimArticleContent(chunk, article);
+  if (!content) return { tipo: "sin_resultados", respuesta: `El registro encontrado no permite aislar de forma segura el texto principal del artículo ${article}; no transcribiré artículos agrupados ni encabezados de otras disposiciones como si fueran parte de él.`, chunks: [chunk] };
+  const warning = exactArticleStatusWarning(chunk);
+  return { tipo: "respuesta_local", respuesta: [`${chunk.referencia}`, content, warning].filter(Boolean).join("\n\n"), chunks: [chunk] };
+}
+
+function addDocumentedCrossReferenceChunks(question: string, selected: LocalChunk[], corpus: LocalChunk[]): LocalChunk[] {
+  if (!isNormativeInterpretationRequest(question) || !selected.length) return selected;
+  const additions: LocalChunk[] = [];
+  for (const sourceChunk of selected) {
+    if (sourceChunk.kind !== "articulo") continue;
+    const sourceNorm = primaryNormativeIdentity(sourceChunk);
+    if (!sourceNorm) continue;
+    const sourceContent = getObjectField(sourceChunk.raw, ["contenido", "content", "texto", "text"]) || sourceChunk.text;
+    const referencedArticles = extractArticleNumbersFromQuery(sourceContent)
+      .filter((article) => !articleMatches(sourceChunk, article));
+    for (const article of referencedArticles) {
+      const independent = corpus.find((candidate) => candidate !== sourceChunk
+        && candidate.kind === "articulo"
+        && !candidate.metadata?.norma_modificatoria
+        && !selected.includes(candidate)
+        && articleMatches(candidate, article)
+        && chunkMatchesNormativeArticle(candidate, sourceNorm, article)
+        && ["original", "unspecified"].includes(String(localChunkNormativeRole(candidate, sourceNorm)))
+        && !exactArticleControlNotice(candidate, article)
+        && !additions.includes(candidate));
+      if (independent) additions.push(independent);
+      if (additions.length >= 4) break;
+    }
+    if (additions.length >= 4) break;
+  }
+  if (!additions.length) return selected;
+  const combined = [...selected, ...additions];
+  const configuredMaxTokens = Number(getEnv("GROQ_MAX_TOKENS") || 900);
+  const maxTokens = isComplexRetrievalQuery(question) ? Math.min(Math.max(configuredMaxTokens, 1200), 1800) : Math.min(configuredMaxTokens, 600);
+  const references = Array.from(new Set(combined.map((chunk) => chunk.referencia)));
+  const estimatedInputTokens = Math.ceil((buildGroqSystemPrompt().length + buildContext(combined).length
+    + question.length + references.join(" | ").length + 400) / 4);
+  return estimatedInputTokens + maxTokens <= GROQ_ESTIMATED_TPM_BUDGET ? combined : selected;
 }
 
 function buildDocumentedLicenseAuthorityAnswer(question: string, chunks: LocalChunk[]): string | null {
@@ -5989,6 +6172,185 @@ function citedNormArticlePairsAreSupported(answer: string, chunks: LocalChunk[])
   return pairs.every(({ norm, article }) => normativeArticlePairSupported(answer, chunks, norm, article));
 }
 
+type TemporalQuantity = { value: number; unit: string; start: number; end: number; clause: string; context: string[] };
+
+const spanishCardinals: Record<string, number> = {
+  cero: 0, un: 1, uno: 1, una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9,
+  diez: 10, once: 11, doce: 12, trece: 13, catorce: 14, quince: 15, dieciseis: 16, diecisiete: 17,
+  dieciocho: 18, diecinueve: 19, veinte: 20, veintiuno: 21, veintiun: 21, veintiuna: 21, veintidos: 22,
+  veintitres: 23, veinticuatro: 24, veinticinco: 25, veintiseis: 26, veintisiete: 27, veintiocho: 28,
+  veintinueve: 29, treinta: 30, cuarenta: 40, cincuenta: 50, sesenta: 60, setenta: 70, ochenta: 80,
+  noventa: 90, cien: 100, ciento: 100,
+};
+
+function parseSpanishCardinal(value: string): number | null {
+  const normalized = normalizeStructuredEvidence(value).replace(/[()]/g, " ").trim().replace(/\s+/g, " ");
+  if (/^\d+$/.test(normalized)) return Number(normalized);
+  const words = normalized.split(/\s+y\s+|\s+/).filter(Boolean);
+  if (words.length === 1) return Object.prototype.hasOwnProperty.call(spanishCardinals, words[0]) ? spanishCardinals[words[0]] : null;
+  if (words.length === 2 && words[0] === "ciento") {
+    const tail = parseSpanishCardinal(words[1]);
+    return tail === null ? null : 100 + tail;
+  }
+  if (words.length === 2 && Object.prototype.hasOwnProperty.call(spanishCardinals, words[0])
+    && spanishCardinals[words[0]] >= 30 && spanishCardinals[words[0]] < 100
+    && Object.prototype.hasOwnProperty.call(spanishCardinals, words[1]) && spanishCardinals[words[1]] < 10) {
+    return spanishCardinals[words[0]] + spanishCardinals[words[1]];
+  }
+  return null;
+}
+
+function normalizeQuantityText(value: string): string {
+  return (value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9.!?;:\n\s()]/g, " ").replace(/[ \t]+/g, " ");
+}
+
+function temporalQuantityMentions(text: string): TemporalQuantity[] {
+  const normalized = normalizeQuantityText(text);
+  const units = "(dias?(?:\\s+(?:corridos|habiles|laborables|calendario))?|mes(?:es)?|anos?|semanas?|horas?|minutos?)";
+  const word = "(?:ciento\\s+(?:\\d+|[a-z]+)(?:\\s+y\\s+(?:[a-z]+))?|(?:veinti[a-z]+|[a-z]+)(?:\\s+y\\s+[a-z]+)?)";
+  const number = `(?:\\d+|${word})(?:\\s*\\(\\s*(?:\\d+|${word})\\s*\\))?`;
+  const expression = new RegExp(`\\b(${number})\\s*${units}\\b`, "g");
+  const matches: TemporalQuantity[] = [];
+  for (const match of normalized.matchAll(expression)) {
+    const rawNumber = match[1];
+    const bracket = rawNumber.match(/\(([^)]+)\)/);
+    const primary = parseSpanishCardinal(rawNumber.replace(/\([^)]*\)/, "").trim());
+    const alternate = bracket ? parseSpanishCardinal(bracket[1]) : null;
+    if (primary === null || (bracket && alternate !== null && alternate !== primary)) continue;
+    const unitText = normalizeText(match[2] || "");
+    const unit = unitText.startsWith("dia") ? `dia:${unitText.split(/\s+/)[1] || "sin_calificador"}` : unitText.replace(/s$/, "");
+    const start = match.index || 0;
+    const end = start + match[0].length;
+    const clauseStart = Math.max(normalized.lastIndexOf(".", start), normalized.lastIndexOf(";", start),
+      normalized.lastIndexOf("!", start), normalized.lastIndexOf("?", start), normalized.lastIndexOf("\n", start)) + 1;
+    const nextStops = [".", ";", "!", "?", "\n"].map((stop) => normalized.indexOf(stop, end)).filter((index) => index >= 0);
+    const clauseEnd = nextStops.length ? Math.min(...nextStops) : normalized.length;
+    const clause = normalized.slice(clauseStart, clauseEnd);
+    const words: string[] = clause.match(/[a-z0-9]+/g) || [];
+    const localStart = Math.max(0, words.indexOf(rawNumber.split(/\s+/)[0]) - 24);
+    const numericStopWords = new Set<string>(Object.keys(spanishCardinals));
+    const generic = new Set<string>(["articulo", "articulos", "decreto", "ley", "norma", "licencia", "licencias", "renovacion", "renovar", "proceder", "procede", "establece", "establecen", "dispone", "disponen", "indica", "indican", "menciona", "mencionas", "senala", "senalan", "concede", "otorga", "otorgara", "corresponde", "deben", "debe", "debera", "deberan", "pasar", "transcurrir", "transcurrido", "transcurridos", "dias", "dia", "mes", "meses", "ano", "anos", "semana", "semanas", "hora", "horas", "minuto", "minutos", "hasta", "desde", "despues", "luego", "por", "para", "segun", "este", "esta", "del", "las", "los", "una", "uno", "que"]);
+    const conditionMarkers = new Set<string>(["no", "sin", "con", "excepto", "salvo", "nunca", "ni"]);
+    const context = words.slice(localStart, Math.min(words.length, localStart + 48))
+      .filter((token) => (token.length > 3 || conditionMarkers.has(token)) && !numericStopWords.has(token) && !generic.has(token) && !/^\d+$/.test(token));
+    matches.push({ value: primary, unit, start, end, clause, context });
+  }
+  return matches;
+}
+
+function quantityContextMatches(claim: TemporalQuantity, source: TemporalQuantity): boolean {
+  if (!claim.context.length) return true;
+  const sourceTerms = source.context;
+  const sameTerm = (term: string) => sourceTerms.some((candidate) => candidate === term || (candidate.length >= 5 && term.length >= 5
+    && (candidate.startsWith(term) || term.startsWith(candidate))));
+  const cues = (clause: string) => {
+    const text = normalizeText(clause);
+    const found = new Set<string>();
+    if (/\b(?:agot\w*|termino maximo|plazo maximo)\b/.test(text)) found.add("agotamiento_maximo");
+    if (/\breinteg\w*/.test(text)) found.add("reintegro");
+    if (/\bperiodos? discontinu\w*/.test(text)) found.add("periodo_discontinuo");
+    if (/\b(?:sin haber hecho uso|sin uso|no medie.{0,50}uso)\b/.test(text)) found.add("sin_uso");
+    if (/\bcon uso\b/.test(text)) found.add("con_uso");
+    if (/\bprematur\w*/.test(text)) found.add("prematuridad");
+    if (/\bmultiples?\b/.test(text)) found.add("nacimiento_multiple");
+    if (/\b(?:maternidad|embarazo)\b/.test(text)) found.add("maternidad");
+    if (/\b(?:paternidad|nacimiento de hijo)\b/.test(text)) found.add("paternidad");
+    return found;
+  };
+  const claimCues = cues(claim.clause);
+  const sourceCues = cues(source.clause);
+  if ([...claimCues].some((cue) => !sourceCues.has(cue))) return false;
+  if (claimCues.has("con_uso") && sourceCues.has("sin_uso")) return false;
+  if (claimCues.has("sin_uso") && sourceCues.has("con_uso")) return false;
+  if (claim.context.length && !claim.context.some(sameTerm)) return false;
+  const claimNegations = claim.context.filter((term) => ["no", "sin", "excepto", "salvo", "nunca", "ni"].includes(term));
+  if (claimNegations.some((term) => !sourceTerms.includes(term))) return false;
+  if (claim.context.includes("con") && sourceTerms.includes("sin") && claim.context.includes("uso") && sourceTerms.includes("uso")) return false;
+  if (claim.context.includes("sin") && sourceTerms.includes("con") && claim.context.includes("uso") && sourceTerms.includes("uso")) return false;
+  return true;
+}
+
+function normativeArticleSupportsQuantity(claim: TemporalQuantity, pair: NormArticleAssociation, chunks: LocalChunk[]): boolean {
+  const documents = chunks.filter((chunk) => chunk.kind === "articulo" && articleMatches(chunk, pair.article)
+    && chunkMatchesNormativeArticle(chunk, pair.norm, pair.article) && !exactArticleControlNotice(chunk, pair.article));
+  const evidenceClaims = documents.flatMap((chunk) => {
+    const sourceText = getObjectField(chunk.raw, ["contenido", "content", "texto", "text"]) || chunk.text;
+    const isolated = extractVerbatimArticleContent(chunk, pair.article) || sourceText;
+    return temporalQuantityMentions(isolated);
+  });
+  return evidenceClaims.some((source) => source.value === claim.value && source.unit === claim.unit && quantityContextMatches(claim, source));
+}
+
+function normativePairForQuantity(sentence: string, claim: TemporalQuantity, pairs: NormArticleAssociation[], fallback: NormArticleAssociation | null): NormArticleAssociation | null {
+  const normalized = normalizeQuantityText(sentence);
+  const references = Array.from(normalized.matchAll(/\b(?:articulos?|arts?)\.?\s*(\d+)\b/g))
+    .filter((match) => (match.index || 0) < claim.start);
+  let attributed: NormArticleAssociation | null = null;
+  for (let index = 0; index < references.length; index += 1) {
+    const reference = references[index];
+    const article = reference[1];
+    const pairChoices = pairs.filter((pair) => pair.article === article);
+    if (pairChoices.length !== 1) continue;
+    const end = Math.min(references[index + 1]?.index ?? claim.start, claim.start);
+    const start = (reference.index || 0) + reference[0].length;
+    const attributionScope = normalized.slice(start, end);
+    if (/\b(?:establece|establecen|dispone|disponen|indica|indican|concede|conceden|otorga|otorgan|reconoce|reconocen|regula|regulan|prev[eé]|fija|fijan|determina|determinan)\b/.test(attributionScope)) {
+      attributed = pairChoices[0];
+    }
+  }
+  if (attributed) return attributed;
+  if (pairs.length === 1) return pairs[0];
+  return fallback;
+}
+
+function quantityIsExplicitlyUserProvided(claim: TemporalQuantity, sentence: string, question: string): boolean {
+  const supplied = temporalQuantityMentions(question).some((quantity) => quantity.value === claim.value && quantity.unit === claim.unit);
+  const context = normalizeStructuredEvidence(sentence);
+  return supplied && /\b(?:en tu caso|segun indicas|como indicas|mencionas|señalas|senalas|hace|pasaron|transcurrieron|llevas)\b/.test(context)
+    && !/\b(?:el articulo|la norma|el decreto)\b.{0,50}\b(?:establece|dispone|concede|otorga|exige|preve)\b/.test(context);
+}
+
+function citedNumericClaimsAreSupported(answer: string, chunks: LocalChunk[], question = "", multipleChoiceQuestion = false): boolean {
+  const queryPairs = extractNormArticleAssociations(question);
+  const singleQueryPair = queryPairs.length === 1 ? queryPairs[0] : null;
+  const questionHasMultipleChoiceOptions = multipleChoiceQuestion || (question.match(/(?:^|\s)[A-E][.)]\s/g) || []).length >= 2;
+  for (const paragraph of answer.split(/\n\s*\n/)) {
+    let activePairs: NormArticleAssociation[] = singleQueryPair ? [singleQueryPair] : [];
+    for (const sentence of paragraph.split(/(?<=[.!?])\s+/)) {
+      const sentencePairs = extractNormArticleAssociations(sentence);
+      const articleNumbers = extractCitedArticleRefs(sentence);
+      if (sentencePairs.length) activePairs = sentencePairs;
+      else if (parseNormativeReferences(sentence).length) activePairs = [];
+      else if (articleNumbers.length && (activePairs.length || singleQueryPair)) {
+        const norm = activePairs[0]?.norm || singleQueryPair!.norm;
+        activePairs = articleNumbers.map((article) => ({ norm, article }));
+      }
+      // Reconciled answer choices are alternatives being evaluated, not
+      // assertions that every listed option is legally true. Their selected
+      // labels and supporting evidence are checked by the multiple-choice
+      // validator; keep numeric-claim validation on the explanatory prose.
+      if (questionHasMultipleChoiceOptions && /(?:^|\s)[A-E][).]\s/.test(sentence)) continue;
+      const claims = temporalQuantityMentions(sentence);
+      for (const claim of claims) {
+        if (quantityIsExplicitlyUserProvided(claim, sentence, question)) continue;
+        const targetPair = normativePairForQuantity(sentence, claim, activePairs, singleQueryPair);
+        if (!targetPair) {
+          // A number in an option, example, or other non-normative sentence is
+          // not a legal claim merely because the response discusses a norm.
+          // Explicitly attributed legal quantities remain fail-closed.
+          const normalizedSentence = normalizeText(sentence);
+          const hasNormativeAttribution = /\b(?:articulo|norma|decreto|ley)\b.{0,100}\b(?:establece|dispone|indica|concede|otorga|reconoce|regula|prev[eé]|fija|determina)\b/.test(normalizedSentence);
+          if (hasNormativeAttribution) return false;
+          continue;
+        }
+        if (!normativeArticleSupportsQuantity(claim, targetPair, chunks)) return false;
+      }
+    }
+  }
+  return true;
+}
+
 function normativeArticlePairSupported(answer: string, chunks: LocalChunk[], norm: ReturnType<typeof parseNormativeReferences>[number], article: string): boolean {
   return chunks.some((chunk) => chunkMatchesNormativeArticle(chunk, norm, article)
     || (answerFramesAsDocumentedHeadingDiscrepancy(answer, article) && chunkExplainsNumberedHeadingDiscrepancy(chunk, article, norm)));
@@ -6228,6 +6590,14 @@ export async function runGroqWorkflow(
       return cachedResponse;
     }
 
+    const exactArticleResolution = resolveDirectNormativeTextRequest(questionIntent, dominio, documentos, parsedQuestion);
+    if (exactArticleResolution) {
+      const response = buildOutput({ ok: true, tipo: exactArticleResolution.tipo, origen: "local_rag", dominio,
+        consulta: input.pregunta, respuesta: exactArticleResolution.respuesta, chunks: exactArticleResolution.chunks });
+      if (useResponseCache) setCachedResponse(cacheKey, response);
+      return response;
+    }
+
     const corpusStructuredComparison = buildStructuredDocumentComparison(questionIntent, documentos, parsedQuestion);
     if (corpusStructuredComparison) {
       const answer = corpusStructuredComparison.answer;
@@ -6247,7 +6617,8 @@ export async function runGroqWorkflow(
     const isComplexRetrieval = isComplexRetrievalQuery(intentQuestionEffective);
     const adaptiveMaxResults = input.maxResults ?? (isComplexRetrieval || parsedQuestion.options.length ? 5 : 3);
     const searchInput = { ...input, maxResults: adaptiveMaxResults, pregunta: intentQuestionEffective };
-    const chunks = await searchLocalFragments(searchInput, dominio, documentos, parsedQuestion.optionsText);
+    const retrievedChunks = await searchLocalFragments(searchInput, dominio, documentos, parsedQuestion.optionsText);
+    const chunks = addDocumentedCrossReferenceChunks(questionIntent, retrievedChunks, documentos);
     console.log("[chatbot] retrieval_complete", { dominio, motor: "local_rag", fragmentos: chunks.length,
       corpusFingerprint: cachedChunksVersion.slice(0, 12), duracionMs: Date.now() - workflowStartedAt });
 
@@ -6446,7 +6817,8 @@ export async function runGroqWorkflow(
       const supportedArticles = citedArticlesAreSupported(generacionGroq.text, chunks);
       const supportedNorms = citedNormsAreSupported(generacionGroq.text, chunks);
       const supportedPairs = citedNormArticlePairsAreSupported(generacionGroq.text, chunks);
-      if (!supportedArticles || !supportedNorms || !supportedPairs) {
+      const supportedNumericClaims = citedNumericClaimsAreSupported(generacionGroq.text, chunks, intentQuestionEffective, parsedQuestion.options.length > 0);
+      if (!supportedArticles || !supportedNorms || !supportedPairs || !supportedNumericClaims) {
         console.warn("[groqWorkflow] unsupported_normative_citation_rejected", JSON.stringify(getUnsupportedCitationDiagnostics(generacionGroq.text, chunks)));
         return buildOutput({
           ok: true,
