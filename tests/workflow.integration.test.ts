@@ -1512,6 +1512,249 @@ test("v3.6 complementaria: artículos homónimos de jurisdicciones distintas no 
   assert.match(outcome.result.respuesta, /Catamarca/i); assert.match(outcome.result.respuesta, /Jujuy/i);
 });
 
+test("v3.7: las tres consultas interpretativas Cloud Run mantienen como principal el artículo normativo pedido", async () => {
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes", url: "mock://v37-principal", activo: true }];
+  const firstQuestion = "Que establece el articulo 22 del Decreto 1092/2015 si ya utilice toda mi licencia de largo tratamiento y me reincorpore hace dos años?";
+  const firstAnswer = "El artículo 22 del Decreto Acuerdo 1092/2015 dispone que, agotado el término máximo, deben transcurrir cinco años para una nueva licencia por largo tratamiento. Como mencionás que pasaron dos años desde el reintegro, restan tres años para completar ese plazo.";
+  const first = await runWithSources(firstQuestion, sources, { "mock://v37-principal": licenseV111Real }, firstAnswer);
+  assert.equal(first.generated, true);
+  assert.match(first.prompt, /Evidencia normativa principal solicitada[\s\S]*ART[IÍ]CULO 22/);
+  assert.match(first.prompt, /Evidencia normativa complementaria[\s\S]*ART[IÍ]CULO 20/);
+  assert.match(first.result.respuesta, /cinco años/);
+  assert.match(first.result.respuesta, /restan tres años/);
+  assert.match(first.result.respuesta, /artículo 22/i);
+
+  const denial = await runWithSources(firstQuestion, sources, { "mock://v37-principal": licenseV111Real },
+    "No dispongo del contenido del artículo 22 del Decreto 1092/2015.");
+  assert.notEqual(denial.result.tipo, "respuesta_ia");
+  assert.match(denial.result.respuesta, /ART[IÍ]CULO 22|Artículo 22/);
+  assert.doesNotMatch(denial.result.respuesta, /no dispongo del contenido/i);
+
+  const secondQuestion = "Explica como se recupera el plazo total de licencia por largo tratamiento cuando existen periodos discontinuos segun el articulo 22 del Decreto 1092/2015.";
+  const second = await runWithSources(secondQuestion, sources, { "mock://v37-principal": licenseV111Real },
+    "El artículo 21 del Decreto 1092/2015 regula el alta médica y el reintegro al servicio.");
+  assert.notEqual(second.result.tipo, "respuesta_ia");
+  assert.match(second.prompt, /Evidencia normativa principal solicitada[\s\S]*ART[IÍ]CULO 22/);
+  assert.match(second.prompt, /Evidencia complementaria[\s\S]*ART[IÍ]CULO 21/);
+  assert.equal(second.result.error, "unsupported_main_evidence_rejected");
+  assert.doesNotMatch(second.result.respuesta, /El artículo 21 del Decreto 1092\/2015 regula/);
+
+  const thirdQuestion = "Segun el articulo 30 del Decreto 1092/2015, si agote los quince dias de licencia remunerada por atencion familiar y mi familiar sigue necesitando cuidados, que alternativas tengo?";
+  const third = await runWithSources(thirdQuestion, sources, { "mock://v37-principal": licenseV111Real },
+    "El artículo 30 permite hasta 15 días corridos de licencia por año para la atención personal de un miembro del grupo familiar. Puede ampliarse hasta 45 días corridos adicionales sin goce de haberes; en casos excepcionales, puede extenderse hasta la finalización del calendario escolar con informe de Junta Médica y del Área de Asistencia Social.");
+  assert.equal(third.result.tipo, "respuesta_ia", third.result.error || third.result.respuesta);
+  assert.match(third.prompt, /Evidencia normativa principal solicitada[\s\S]*ART[IÍ]CULO 30/);
+  assert.match(third.prompt, /quince \(15\) días corridos[\s\S]*cuarenta y cinco \(45\) días corridos más sin goce de haberes/);
+  assert.match(third.prompt, /finalización del calendario escolar[\s\S]*Junta Médica[\s\S]*Área de Asistencia Social/);
+  assert.match(third.result.respuesta, /15 días/);
+  assert.match(third.result.respuesta, /45 días corridos adicionales sin goce/);
+  assert.match(third.result.respuesta, /finalización del calendario escolar/);
+  assert.match(third.result.respuesta, /Junta Médica.*Área de Asistencia Social/);
+
+  const abbreviatedSources = sources.map((source) => ({ ...source, url: "mock://v37-principal-abbreviated-days" }));
+  const abbreviated = await runWithSources(thirdQuestion, abbreviatedSources, { "mock://v37-principal-abbreviated-days": licenseV111Real },
+    "El artículo 30 permite hasta 15 días con goce íntegro de haberes por año para la atención del grupo familiar. La licencia puede ampliarse hasta 45 días adicionales sin goce de haberes.");
+  assert.equal(abbreviated.result.tipo, "respuesta_ia", abbreviated.result.error || abbreviated.result.respuesta);
+
+  const incorrectPay = await runWithSources(thirdQuestion, sources, { "mock://v37-principal": licenseV111Real },
+    "El artículo 30 permite quince días remunerados y cuarenta y cinco días adicionales también con goce íntegro de haberes.");
+  assert.notEqual(incorrectPay.result.tipo, "respuesta_ia");
+});
+
+test("v3.7: una respuesta interpretativa rechazada no queda en caché y permite una generación corregida", async () => {
+  const url = "mock://v37-no-cache-rejected";
+  const sourceManifest = { version: "v37-no-cache", fuentes: [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015", url, activo: true }] };
+  const question = "Que establece el articulo 22 del Decreto 1092/2015 si ya utilice toda mi licencia y me reincorpore hace dos años?";
+  const before = requests.length;
+  const previousAnswer = mockAnswer;
+  const payloads: Record<string, unknown> = { [url]: licenseV111Real };
+  setWorkflowTestDependencies({ now: () => now, fetchJson: async (requested) => requested === "mock://manifest" ? sourceManifest : payloads[requested], groqClient: mockClient });
+  try {
+    mockAnswer = "No dispongo del contenido del artículo 22 del Decreto 1092/2015.";
+    const rejected = await runGroqWorkflow({ pregunta: question });
+    assert.notEqual(rejected.tipo, "respuesta_ia");
+    assert.equal(rejected.error, "unsupported_main_evidence_rejected");
+    assert.equal(requests.length, before + 1);
+    now += 1000;
+    mockAnswer = "Para la licencia de largo tratamiento, el artículo 22 dispone que deben transcurrir cinco años desde el reintegro para una nueva licencia.";
+    const corrected = await runGroqWorkflow({ pregunta: question });
+    assert.equal(corrected.tipo, "respuesta_ia", corrected.error || corrected.respuesta);
+    assert.equal(requests.length, before + 2);
+  } finally { mockAnswer = previousAnswer; }
+});
+
+test("v3.7 final: el artículo 22 distingue el plazo de períodos discontinuos del reintegro y valida el cálculo por condición", async () => {
+  const url = "mock://v37-final-article22-conditions";
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url, activo: true }];
+  const discontinuousQuestion = "Explica qué condición establece el artículo 22 del Decreto 1092/2015 para períodos discontinuos sin uso de licencias.";
+  const validDiscontinuous = await runWithSources(discontinuousQuestion, sources, { [url]: licenseV111Real },
+    "El artículo 22 dispone que, entre períodos discontinuos, no debe mediar un término de tres años sin haber hecho uso de licencias por este tipo; si transcurre ese lapso, los períodos no se consideran y el docente conserva derecho al lapso total.");
+  assert.equal(validDiscontinuous.result.tipo, "respuesta_ia", validDiscontinuous.result.error || validDiscontinuous.result.respuesta);
+  const wrongDiscontinuous = await runWithSources(discontinuousQuestion, sources, { [url]: licenseV111Real },
+    "El artículo 22 dispone que, entre períodos discontinuos, deben pasar cinco años sin uso para recuperar el lapso total.");
+  assert.notEqual(wrongDiscontinuous.result.tipo, "respuesta_ia");
+  assert.equal(wrongDiscontinuous.result.error, "unsupported_normative_citation_rejected");
+
+  const calculationQuestion = "¿Qué establece el artículo 22 del Decreto 1092/2015 si ya utilicé toda mi licencia y me reincorporé hace dos años?";
+  const validCalculation = await runWithSources(calculationQuestion, sources, { [url]: licenseV111Real },
+    "El artículo 22 establece que, agotado el término máximo, deben transcurrir cinco años para una nueva licencia. Como te reintegraste hace dos años, restan tres años para completar ese plazo.");
+  assert.equal(validCalculation.result.tipo, "respuesta_ia", validCalculation.result.error || validCalculation.result.respuesta);
+  const wrongCalculation = await runWithSources(calculationQuestion, sources, { [url]: licenseV111Real },
+    "El artículo 22 establece que, para períodos discontinuos, deben pasar tres años sin uso. Como te reintegraste hace dos años, resta un año para completar el plazo máximo aplicable.");
+  assert.notEqual(wrongCalculation.result.tipo, "respuesta_ia");
+  assert.equal(wrongCalculation.result.error, "unsupported_normative_citation_rejected");
+});
+
+test("v3.7 final: asocia cantidades y condiciones por segmento aun dentro de una misma oración", async () => {
+  const url = "mock://v37-final-article30-conditions";
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url, activo: true }];
+  const question = "Explica qué alternativas de licencia por atención familiar contempla el artículo 30 del Decreto 1092/2015.";
+  const valid = await runWithSources(question, sources, { [url]: licenseV111Real },
+    "El artículo 30 contempla hasta 15 días corridos con goce de haberes y hasta 45 días corridos adicionales sin goce de haberes.");
+  assert.equal(valid.result.tipo, "respuesta_ia", valid.result.error || valid.result.respuesta);
+  const wordsAndEnumeration = await runWithSources(question, sources, { [url]: licenseV111Real },
+    "El artículo 30 prevé quince (15) días corridos con goce de haberes, y cuarenta y cinco (45) días corridos adicionales sin goce de haberes.");
+  assert.equal(wordsAndEnumeration.result.tipo, "respuesta_ia", wordsAndEnumeration.result.error || wordsAndEnumeration.result.respuesta);
+  const swapped = await runWithSources(question, sources, { [url]: licenseV111Real },
+    "El artículo 30 contempla hasta 15 días corridos sin goce de haberes y hasta 45 días corridos adicionales con goce de haberes.");
+  assert.notEqual(swapped.result.tipo, "respuesta_ia");
+  assert.equal(swapped.result.error, "unsupported_normative_citation_rejected");
+  const paid45 = await runWithSources(question, sources, { [url]: licenseV111Real },
+    "El artículo 30 concede hasta 45 días corridos remunerados para atender al grupo familiar.");
+  assert.notEqual(paid45.result.tipo, "respuesta_ia");
+});
+
+test("v3.7 final: validación y referencias usan únicamente los fragmentos enviados después del presupuesto", async () => {
+  const url = "mock://v37-final-budget-evidence";
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url, activo: true }];
+  const expanded = structuredClone(licenseV111Real);
+  const article20 = expanded.find((record: any) => String(record.articulo) === "20");
+  article20.contenido = `${article20.contenido}\n${article20.contenido.repeat(55)}`;
+  const question = "Explica qué regula el artículo 22 del Decreto 1092/2015 sobre el reintegro.";
+  const events: string[] = [];
+  const originalLog = console.log;
+  console.log = (...values: unknown[]) => events.push(values.map((value) => typeof value === "string" ? value : JSON.stringify(value)).join(" "));
+  let outcome: Awaited<ReturnType<typeof runWithSources>>;
+  try {
+    outcome = await runWithSources(question, sources, { [url]: expanded },
+      "El artículo 20 del Decreto 1092/2015 reconoce hasta un año de licencia con goce íntegro de haberes.");
+  } finally { console.log = originalLog; }
+  assert.equal(outcome.generated, true);
+  const budgetEvent = events.find((event) => event.includes("provider_request")) || "";
+  assert.match(budgetEvent, /fragmentosEnviados[^\n]*1/);
+  assert.match(budgetEvent, /descartadosPorPresupuesto[^\n]*[1-9]/);
+  const blocks = outcome.prompt.split(/(?=### Fragmento \d+)/).filter((block) => block.includes("### Fragmento"));
+  const primaryBlocks = blocks.filter((block) => /Rol: Evidencia normativa principal solicitada/.test(block));
+  assert.ok(primaryBlocks.some((block) => /Artículo\/s: 22/.test(block) && /ART[IÍ]CULO 22/.test(block)));
+  assert.equal(blocks.some((block) => /Artículo\/s: 20/.test(block) && /Contenido:\s*\[?ART[IÍ]CULO 20/.test(block)), false,
+    "el bloque de artículo 20 no debe estar en el prompt si se descartó para cumplir el presupuesto");
+  assert.equal(outcome.result.origen, "local_rag_fallback");
+  assert.equal(outcome.result.error, "unsupported_normative_citation_rejected");
+  assert.doesNotMatch(outcome.result.respuesta, /reconoce hasta un año de licencia/);
+  assert.equal(outcome.result.articulos.length, 1);
+  assert.match(outcome.result.articulos[0].articulo, /22/);
+});
+
+test("v3.7 final: todos los artículos principales solicitados quedan protegidos y una falta impide la comparación", async () => {
+  const url = "mock://v37-final-multiple-primary";
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url, activo: true }];
+  const question = "Compara las condiciones de los artículos 22 y 30 del Decreto 1092/2015.";
+  const answer = "El artículo 22 regula el cómputo de períodos discontinuos y el derecho al lapso total cuando se cumple la condición de falta de uso. El artículo 30 contempla la atención de un miembro del grupo familiar, con un período inicial con goce de haberes y una ampliación sin goce.";
+  const outcome = await runWithSources(question, sources, { [url]: licenseV111Real }, answer);
+  assert.equal(outcome.result.tipo, "respuesta_ia", outcome.result.error || outcome.result.respuesta);
+  const blocks = outcome.prompt.split(/(?=### Fragmento \d+)/).filter((block) => block.includes("### Fragmento"));
+  const primaryBlocks = blocks.filter((block) => /Rol: Evidencia normativa principal solicitada/.test(block));
+  assert.ok(primaryBlocks.some((block) => /Artículo\/s: 22/.test(block) && /ART[IÍ]CULO 22/.test(block)));
+  assert.ok(primaryBlocks.some((block) => /Artículo\/s: 30/.test(block) && /ART[IÍ]CULO 30/.test(block)));
+  assert.equal((requests.at(-1).messages[1].content.match(/Rol: Evidencia normativa principal solicitada/g) || []).length, 2);
+
+  const missingUrl = "mock://v37-final-multiple-primary-missing";
+  const missingSources = [{ ...sources[0], url: missingUrl }];
+  const before = requests.length;
+  const missing = await runWithSources("Compara los artículos 22 y 999 del Decreto 1092/2015.", missingSources,
+    { [missingUrl]: licenseV111Real }, "No debe consultarse el modelo ni completar artículos ausentes.");
+  assert.equal(missing.generated, false);
+  assert.equal(requests.length, before);
+  assert.match(missing.result.respuesta, /no contiene el\/los artículo\/s solicitado\/s: 999/i);
+});
+
+test("v3.7 final: el fallback de una disposición agrupada conserva solo el artículo principal", async () => {
+  const url = "mock://v37-final-grouped-fallback";
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url, activo: true }];
+  const original20 = licenseV111Real.find((record: any) => String(record.articulo) === "20").contenido;
+  const original21 = licenseV111Real.find((record: any) => String(record.articulo) === "21").contenido;
+  const original22 = licenseV111Real.find((record: any) => String(record.articulo) === "22").contenido;
+  const grouped = [{ articulo: "20, 21, 22", contenido: `${original20}\n\n${original21}\n\n${original22}` }];
+  const outcome = await runWithSources("Explica la condición del artículo 21 del Decreto 1092/2015.", sources,
+    { [url]: grouped }, "El artículo 21 del Decreto 1092/2015 concede 99 meses de licencia con goce de haberes.");
+  assert.equal(outcome.generated, true);
+  assert.match(outcome.prompt, /Evidencia normativa principal solicitada[\s\S]*ART[IÍ]CULO 21/);
+  assert.equal(outcome.result.origen, "local_rag_fallback");
+  assert.match(outcome.result.respuesta, /ART[IÍ]CULO 21/);
+  assert.doesNotMatch(outcome.result.respuesta, /ART[IÍ]CULO 20|ART[IÍ]CULO 22/);
+  assert.equal(outcome.result.articulos.length, 1);
+  assert.match(outcome.result.articulos[0].articulo, /21/);
+});
+
+test("v3.7 final: mantiene el alcance documental en Ley 3122, Decreto 533 y Ley 26058", async () => {
+  const lawSource = [{ id: "estatuto_docente_ley_3122", dominio: "estatuto", referencia: "Ley Provincial 3122", url: "mock://v37-final-law3122", activo: true }];
+  const lawAnswer = "El artículo 6 de la Ley Provincial 3122 reconoce estabilidad en el cargo y una remuneración justa, dentro de los términos del Estatuto.";
+  const law = await runWithSources("Explica qué derechos reconoce el artículo 6 de la Ley Provincial 3122.", lawSource,
+    { "mock://v37-final-law3122": estatutoRegression }, lawAnswer);
+  assert.equal(law.result.tipo, "respuesta_ia", law.result.error || law.result.respuesta);
+  assert.match(law.prompt, /ART[IÍ]CULO 6/);
+  assert.ok(requests.at(-1).max_tokens <= 600, "una interpretación simple no debe reservar salida de consulta compleja");
+
+  const mobilitySource = [{ id: "movilidad_docente_decreto_533", dominio: "coberturas", referencia: "Decreto Acuerdo 533/2021 Catamarca", url: "mock://v37-final-decreto533", activo: true }];
+  const beforeMobility = requests.length;
+  const mobility = await runWithSources("¿Qué establece el artículo 6 del Decreto 533/2021?", mobilitySource,
+    { "mock://v37-final-decreto533": decreto533 }, "No debe consultarse Groq.");
+  assert.equal(mobility.generated, false);
+  assert.equal(requests.length, beforeMobility);
+  assert.match(mobility.result.respuesta, /primer docente suplente/);
+
+  const nationalSource = [{ id: "ley_26058_educacion_tecnico_profesional", dominio: "educacion_tecnico_profesional", referencia: "Ley Nacional 26.058", url: "mock://v37-final-law26058", activo: true }];
+  const national = await runWithSources("Explica los fines y objetivos del artículo 6 de la Ley Nacional 26058.", nationalSource,
+    { "mock://v37-final-law26058": ley26058 }, "El artículo 6 de la Ley Nacional 26058 establece fines para estructurar una política nacional y federal de Educación Técnico Profesional y fortalecer su organización.");
+  assert.equal(national.result.tipo, "respuesta_ia", national.result.error || national.result.respuesta);
+  assert.match(national.prompt, /Ley Nacional 26\.058/);
+  assert.match(national.prompt, /ART[IÍ]CULO 6/);
+});
+
+test("v3.7 final: falta de datos del caso permite una abstención delimitada sin filtrar cantidades a logs", async () => {
+  const url = "mock://v37-final-abstention";
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url, activo: true }];
+  const question = "¿Qué establece el artículo 22 del Decreto 1092/2015 sobre el reintegro y cuántos años me restan?";
+  const before = requests.length;
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...values: unknown[]) => warnings.push(values.map(String).join(" "));
+  try {
+    const outcome = await runWithSources(question, sources, { [url]: licenseV111Real },
+      "El artículo 22 establece cinco años desde el reintegro para una nueva licencia. No puedo determinar cuántos años te restan sin saber cuándo te reincorporaste.");
+    assert.equal(outcome.result.tipo, "respuesta_ia", outcome.result.error || outcome.result.respuesta);
+    assert.match(outcome.result.respuesta, /no puedo determinar/i);
+    assert.equal(requests.length, before + 1);
+    assert.equal(warnings.some((warning) => /"amount"\s*:\s*\d+|pasaron dos años|reincorporaste hace dos años/i.test(warning)), false);
+  } finally { console.warn = originalWarn; }
+});
+
+test("v3.7 final: la cita del artículo no basta si la respuesta es evasiva o desarrolla solo un complemento", async () => {
+  const url = "mock://v37-final-sufficiency";
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015", url, activo: true }];
+  const question = "Explica la regla de reintegro del artículo 22 del Decreto 1092/2015 después de agotar el plazo máximo.";
+  for (const answer of [
+    "El artículo 22 del Decreto 1092/2015 establece el artículo que preguntaste sobre reintegro y plazo máximo.",
+    "La licencia de largo tratamiento y el reintegro que mencionás se relacionan con el artículo 22 del Decreto 1092/2015.",
+    "El artículo 22 del Decreto 1092/2015 se cita aquí; la regla explicada es únicamente la del artículo 21, sobre alta médica y reintegro.",
+  ]) {
+    const outcome = await runWithSources(question, sources, { [url]: licenseV111Real }, answer);
+    assert.notEqual(outcome.result.tipo, "respuesta_ia", answer);
+    assert.match(outcome.result.respuesta, /No pude validar la interpretación generada/i);
+    assert.doesNotMatch(outcome.result.respuesta, /establece el artículo que preguntaste|la regla explicada es únicamente/i);
+  }
+});
+
 test("v3: nomenclador solicita precisión si hay más de una jornada compatible", async () => {
   const before = requests.length;
   const result = await queryNomencladores("¿Cuántas horas reloj semanales tiene un maestro de grado de escuela común?");
