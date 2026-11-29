@@ -5911,6 +5911,7 @@ function buildGroqSystemPrompt(): string {
   return [
     "Sos el Asistente Virtual de SiDCa. Respondé en español argentino claro y directo, usando exclusivamente los fragmentos entregados. No inventes normas, requisitos, plazos, autoridades, trámites, contactos ni datos faltantes; si falta respaldo, explicitalo. No uses conocimiento externo ni menciones proveedores o tecnología. Preferí respuestas breves y citá la norma/artículo respaldados.",
     "Si la consulta identifica una norma y un artículo, el fragmento marcado como evidencia normativa principal es la base obligatoria de la respuesta. Leelo antes de responder; los fragmentos complementarios solo aclaran referencias internas y nunca lo reemplazan. No afirmes que falta o no está disponible una disposición que aparece íntegra en el contexto. Si el contexto principal no alcanza para resolver una parte personal, separá la regla documentada de los datos faltantes del caso.",
+    "Separá datos/cantidades del usuario de plazos normativos y atribuile cada cifra al artículo correspondiente. Conservá umbrales exactos, negaciones, consecuencias y condiciones de las excepciones; distinguí acumulación de recuperación. No contradigas en la conclusión el texto citado. Usá solo complementos necesarios y respondé breve y directo.",
     "Para trámites, indicá pasos solo si están documentados; si no, reconocé la limitación y recomendá consultar a SiDCa. En servicios, priorizá respuesta_sugerida, ubicación, contactos y enlaces del fragmento, sin alterar números ni mezclar áreas.",
     "Licencias: razones particulares = art. 52; asuntos particulares = art. 45, no son intercambiables. Corto tratamiento: arts. 16-17; largo: 20-22; familiar: 30; maternidad: 27; duelo: 48; clima: 49; capacitación: 34/41; exámenes: 35; superposición: 53-54. Respetá unidades y condiciones literales; no calcules derechos individuales sin datos suficientes.",
     "Inasistencias injustificadas: distinguí art. 85 (cinco o más días laborales consecutivos) de art. 86 (diez no consecutivos en el año); considerá descuento del art. 80 y sanciones del 84 si aparecen. Si no se indica continuidad, explicá ambos escenarios. No afirmes que una solicitud individual es requisito si la norma no lo dice.",
@@ -5939,6 +5940,18 @@ function isComplexRetrievalQuery(pregunta: string): boolean {
   const text = normalizeText(pregunta);
   return /\b(?:explica|explicar|explicame|recupera|recuperar|alternativas?|comparar|comparacion|compara|comparan|comparando|comparado|diferencia|diferencias|relacion|entre|versus|contra|modificar|modifica|modificacion|modificaciones|reemplazar|reemplaza|reemplazo|reemplazado|ademas|por un lado|por otro lado)\b/.test(text) ||
     parseNormativeReferences(pregunta).length > 1 || extractArticleNumbersFromQuery(pregunta).length > 1;
+}
+
+function shouldFocusSingleNormativeArticleContext(question: string, parsedQuestion: ParsedQuestion,
+  targets: RequestedNormativeTarget[] | undefined): boolean {
+  const normalized = normalizeText(question);
+  return Boolean(targets?.length === 1 && isNormativeInterpretationRequest(question)
+    && parseNormativeReferences(question).length === 1
+    && extractNormArticleAssociations(question).length === 1
+    && extractArticleNumbersFromQuery(question).length === 1
+    && parsedQuestion.options.length === 0
+    && !/\b(?:compar\w*|diferencias?|versus|vs|contra)\b/.test(normalized)
+    && !/\b(?:autoridad|funcionario|otorgante|anexo ii|resumen|sintesis)\b/.test(normalized));
 }
 
 async function acquireGroqQueueSlot(): Promise<() => void> {
@@ -6337,13 +6350,14 @@ function parseSpanishCardinal(value: string): number | null {
 
 function normalizeQuantityText(value: string): string {
   return (value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9.!?;:\n\s()]/g, " ").replace(/[ \t]+/g, " ");
+    .replace(/[^a-z0-9.!?;:,\n\s()%]/g, " ").replace(/[ \t]+/g, " ");
 }
 
 function temporalQuantityMentions(text: string): TemporalQuantity[] {
   const normalized = normalizeQuantityText(text);
   const units = "(dias?(?:\\s+(?:corridos|habiles|laborables|calendario))?|mes(?:es)?|anos?|semanas?|horas?|minutos?)";
-  const word = "(?:ciento\\s+(?:\\d+|[a-z]+)(?:\\s+y\\s+(?:[a-z]+))?|(?:veinti[a-z]+|[a-z]+)(?:\\s+y\\s+[a-z]+)?)";
+  const cardinal = Object.keys(spanishCardinals).sort((a, b) => b.length - a.length).join("|");
+  const word = `(?:ciento\\s+(?:\\d+|${cardinal})|(?:${cardinal})(?:\\s+y\\s+(?:${cardinal}))?)`;
   const number = `(?:\\d+|${word})(?:\\s*\\(\\s*(?:\\d+|${word})\\s*\\))?`;
   const expression = new RegExp(`\\b(${number})\\s*${units}\\b`, "g");
   const matches: TemporalQuantity[] = [];
@@ -6354,7 +6368,7 @@ function temporalQuantityMentions(text: string): TemporalQuantity[] {
     const endings = [".", ";", "!", "?", "\n"].map((stop) => normalized.indexOf(stop, end)).filter((index) => index >= 0);
     return { start: sentenceStart, end: endings.length ? Math.min(...endings) : normalized.length };
   };
-  const connector = new RegExp(`(?:,\\s*|\\b(?:y|e|pero|mas|ademas|asimismo)\\s+(?:(?:por\\s+otro\\s+lado|tambien)\\s+)?(?:hasta\\s+)?)(?=${number}\\s*${units}\\b)`, "g");
+  const connector = new RegExp(`(?:\\(\\s*|,\\s*|\\b(?:y|e|pero|mas|ademas|asimismo)\\s+(?:(?:por\\s+otro\\s+lado|tambien)\\s+)?(?:hasta\\s+)?)(?=${number}\\s*${units}\\b)`, "g");
   const segmentFor = (match: RegExpMatchArray) => {
     const start = match.index || 0;
     const end = start + match[0].length;
@@ -6406,6 +6420,7 @@ function quantityContextMatches(claim: TemporalQuantity, source: TemporalQuantit
     if (/\bmultiples?\b/.test(text)) found.add("nacimiento_multiple");
     if (/\b(?:maternidad|embarazo)\b/.test(text)) found.add("maternidad");
     if (/\b(?:paternidad|nacimiento de hijo)\b/.test(text)) found.add("paternidad");
+    if (/\b(?:50\s*%|(?:al|del)\s+50\b|cincuenta por ciento|mitad de haberes|goce parcial)\b/.test(text)) found.add("goce_parcial");
     if (/\b(?:con (?:goce|percepcion)|goce integro|remunerad\w*)\b/.test(text)) found.add("con_goce");
     if (/\b(?:sin (?:goce|haberes|percepcion)|no remunerad\w*)\b/.test(text)) found.add("sin_goce");
     return found;
@@ -6413,6 +6428,9 @@ function quantityContextMatches(claim: TemporalQuantity, source: TemporalQuantit
   const claimCues = cues(claim.clause);
   const sourceCues = cues(source.clause);
   if ([...claimCues].some((cue) => !sourceCues.has(cue))) return false;
+  if (claimCues.has("goce_parcial") && (sourceCues.has("con_goce") || sourceCues.has("sin_goce"))) return false;
+  if (!claimCues.has("goce_parcial") && sourceCues.has("goce_parcial")
+    && (claimCues.has("con_goce") || claimCues.has("sin_goce"))) return false;
   if (claimCues.has("con_uso") && sourceCues.has("sin_uso")) return false;
   if (claimCues.has("sin_uso") && sourceCues.has("con_uso")) return false;
   if (claim.context.length && !claim.context.some(sameTerm) && !claimCues.size) return false;
@@ -6439,13 +6457,116 @@ function normativeArticleSupportsQuantity(claim: TemporalQuantity, pair: NormArt
   return contextMatches.some((source) => source.unit === claim.unit);
 }
 
+function numericValidationSegments(answer: string): Array<{ paragraphIndex: number; sentence: string; startsListItem: boolean }> {
+  const segments: Array<{ paragraphIndex: number; sentence: string; startsListItem: boolean }> = [];
+  for (const [paragraphIndex, paragraph] of answer.split(/\n\s*\n/).entries()) {
+    for (const line of paragraph.split("\n")) {
+      if (!line.trim()) continue;
+      const startsListItem = /^\s*(?:[-*+]\s+|\d+[.)]\s+)/.test(line);
+      // Protect the period in ordered-list markers from sentence splitting.
+      const protectedLine = line.replace(/^(\s*\d+)\.(\s+)/, "$1\uE000$2");
+      let firstSentenceOnLine = true;
+      for (const rawSentence of protectedLine.split(/(?<=[.!?])\s+/)) {
+        const sentence = rawSentence.replace(/\uE000/g, ".").trim();
+        if (!sentence) continue;
+        segments.push({ paragraphIndex, sentence, startsListItem: startsListItem && firstSentenceOnLine });
+        firstSentenceOnLine = false;
+      }
+    }
+  }
+  return segments;
+}
+
+function documentedTemporalBoundaryIsMisstated(answer: string, question: string, chunks: LocalChunk[]): boolean {
+  const pairs = [...extractNormArticleAssociations(question), ...extractNormArticleAssociations(answer)];
+  const uniquePairs = pairs.filter((pair, index) => pairs.findIndex((candidate) => candidate.article === pair.article
+    && normativeIdentityKey(candidate.norm) === normativeIdentityKey(pair.norm)) === index);
+  for (const pair of uniquePairs) {
+    const sourceText = chunks.filter((chunk) => chunk.kind === "articulo" && articleMatches(chunk, pair.article)
+      && chunkMatchesNormativeArticle(chunk, pair.norm, pair.article) && !exactArticleControlNotice(chunk, pair.article))
+      .map((chunk) => extractVerbatimArticleContent(chunk, pair.article)
+        || getObjectField(chunk.raw, ["contenido", "content", "texto", "text"]) || chunk.text).join("\n");
+    const source = normalizeText(sourceText);
+    if (!/periodos? discontinu\w*/.test(source) || !/no medie.{0,100}sin haber hecho uso/.test(source)
+      || !/de darse este supuesto/.test(source)) continue;
+    const thresholds = temporalQuantityMentions(sourceText).filter((quantity) => quantity.unit === "ano"
+      && /no medie.{0,100}sin haber hecho uso/.test(normalizeText(quantity.clause)));
+    const answerQuantities = temporalQuantityMentions(answer);
+    const normalizedAnswer = normalizeText(answer);
+    const inversesResetConsequence = thresholds.some((threshold) => answerQuantities.some((claim) => {
+      const clause = normalizeText(claim.clause);
+      return claim.value === threshold.value && claim.unit === threshold.unit
+        && /\bsi\b.{0,100}\bno\s+(?:media|transcurre\w*|existe|se cumple|se configura|se alcanza)\b/.test(clause)
+        && /no seran considerados|se descartan|se pierden|derecho al lapso total|recupera el lapso total/.test(clause);
+    }));
+    if (inversesResetConsequence) return true;
+    if (thresholds.some((threshold) => answerQuantities.some((claim) => claim.value === threshold.value
+      && claim.unit === threshold.unit && /\b(?:mas de|mayor(?:es)? a|superior(?:es)? a)\b/.test(normalizeText(claim.clause))
+      && /sin haber (?:hecho uso|usado)|sin uso/.test(normalizeText(claim.clause))
+      && /periodos? discontinu\w*/.test(normalizedAnswer)
+      && /acumul\w*|pierde|perdid\w*|no seran considerados/.test(normalizedAnswer)))) return true;
+  }
+  return false;
+}
+
+function calendarEndExceptionScopes(answer: string): string[] {
+  const normalized = normalizeText(answer);
+  return Array.from(normalized.matchAll(/finalizacion del calendario escolar|fin del calendario escolar/g), (match) => {
+    const start = match.index || 0;
+    return normalized.slice(Math.max(0, start - 120), start + match[0].length + 220);
+  });
+}
+
+function calendarExceptionScopeStatus(scope: string): { contradicts: boolean; supports: boolean } {
+  const discontinuous = Array.from(scope.matchAll(/\b(?:por\s+)?periodos? discontinu\w*/g));
+  const deniesDiscontinuous = discontinuous.some((match) => {
+    const prefix = scope.slice(Math.max(0, (match.index || 0) - 75), match.index || 0);
+    return /\b(?:no|sin|nunca)\b[^.!?]{0,70}$/.test(prefix);
+  });
+  const deniesContinuous = /\b(?:no|sin|nunca)\b[^.!?]{0,75}\b(?:periodos?(?:\s+(?:sean|deban ser))?\s+continu\w*|continuidad)\b|\b(?:periodos?(?:\s+(?:sean|deban ser))?\s+continu\w*|continuidad)\b[^.!?]{0,75}\b(?:no|sin|nunca)\b/.test(scope);
+  const assertsDiscontinuous = discontinuous.length > 0 && !deniesDiscontinuous;
+  const assertsContinuous = /\bperiodos?(?:\s+(?:sean|deban ser))?\s+continu\w*/.test(scope) && !deniesContinuous;
+  return { contradicts: assertsDiscontinuous || deniesContinuous, supports: assertsContinuous || deniesDiscontinuous };
+}
+
+function documentedContinuousPeriodConditionIsContradicted(answer: string, question: string, chunks: LocalChunk[]): boolean {
+  const pairs = [...extractNormArticleAssociations(question), ...extractNormArticleAssociations(answer)];
+  const uniquePairs = pairs.filter((pair, index) => pairs.findIndex((candidate) => candidate.article === pair.article
+    && normativeIdentityKey(candidate.norm) === normativeIdentityKey(pair.norm)) === index);
+  const exceptionScopes = calendarEndExceptionScopes(answer);
+  if (!exceptionScopes.length) return false;
+  const hasDocumentedCondition = uniquePairs.some((pair) => chunks.some((chunk) => chunk.kind === "articulo" && articleMatches(chunk, pair.article)
+    && chunkMatchesNormativeArticle(chunk, pair.norm, pair.article) && !exactArticleControlNotice(chunk, pair.article)
+    && /finalizacion del calendario escolar.{0,100}por periodos continuos/.test(normalizeText(
+      extractVerbatimArticleContent(chunk, pair.article) || getObjectField(chunk.raw, ["contenido", "content", "texto", "text"]) || chunk.text))));
+  return hasDocumentedCondition && exceptionScopes.some((scope) => calendarExceptionScopeStatus(scope).contradicts);
+}
+
+function omitsDocumentedContinuousPeriodCondition(answer: string, question: string, chunks: LocalChunk[]): boolean {
+  const pairs = [...extractNormArticleAssociations(question), ...extractNormArticleAssociations(answer)];
+  const uniquePairs = pairs.filter((pair, index) => pairs.findIndex((candidate) => candidate.article === pair.article
+    && normativeIdentityKey(candidate.norm) === normativeIdentityKey(pair.norm)) === index);
+  const exceptionScopes = calendarEndExceptionScopes(answer);
+  if (!exceptionScopes.length) return false;
+  const hasDocumentedCondition = uniquePairs.some((pair) => chunks.some((chunk) => chunk.kind === "articulo" && articleMatches(chunk, pair.article)
+    && chunkMatchesNormativeArticle(chunk, pair.norm, pair.article) && !exactArticleControlNotice(chunk, pair.article)
+    && /finalizacion del calendario escolar.{0,100}por periodos continuos/.test(normalizeText(
+      extractVerbatimArticleContent(chunk, pair.article) || getObjectField(chunk.raw, ["contenido", "content", "texto", "text"]) || chunk.text))));
+  return hasDocumentedCondition && exceptionScopes.some((scope) => !calendarExceptionScopeStatus(scope).supports);
+}
+
 function numericClaimDiagnostics(answer: string, question: string, chunks: LocalChunk[]): Array<Record<string, unknown>> {
   const findings: Array<Record<string, unknown>> = [];
   const queryPairs = extractNormArticleAssociations(question);
   const singleQueryPair = queryPairs.length === 1 ? queryPairs[0] : null;
-  let activePairs: NormArticleAssociation[] = singleQueryPair ? [singleQueryPair] : [];
-  for (const paragraph of answer.split(/\n\s*\n/)) {
-    for (const sentence of paragraph.split(/(?<=[.!?])\s+/)) {
+  let currentParagraph = -1;
+  let activePairs: NormArticleAssociation[] = [];
+  for (const { paragraphIndex, sentence, startsListItem } of numericValidationSegments(answer)) {
+      if (paragraphIndex !== currentParagraph) {
+        currentParagraph = paragraphIndex;
+        activePairs = singleQueryPair ? [singleQueryPair] : [];
+      }
+      if (startsListItem) activePairs = singleQueryPair ? [singleQueryPair] : [];
       const sentencePairs = extractNormArticleAssociations(sentence);
       const articles = extractCitedArticleRefs(sentence);
       if (sentencePairs.length) activePairs = sentencePairs;
@@ -6459,7 +6580,7 @@ function numericClaimDiagnostics(answer: string, question: string, chunks: Local
         continue;
       }
       for (const claim of temporalQuantityMentions(sentence)) {
-        if (quantityIsExplicitlyUserProvided(claim, sentence, question)) continue;
+        if (quantityIsExplicitlyUserProvided(claim, question)) continue;
         const pair = normativePairForQuantity(sentence, claim, activePairs, singleQueryPair);
         if (!pair || normativeArticleSupportsQuantity(claim, pair, chunks)
           || quantityIsGroundedRemainingCalculation(claim, sentence, question, pair, chunks)) continue;
@@ -6475,8 +6596,10 @@ function numericClaimDiagnostics(answer: string, question: string, chunks: Local
             : "incompatible_condition_or_exception";
         findings.push({ article: pair.article, unit: claim.unit, reason });
       }
-    }
   }
+  if (documentedTemporalBoundaryIsMisstated(answer, question, chunks)) findings.push({ reason: "documented_temporal_boundary_misstated" });
+  if (documentedContinuousPeriodConditionIsContradicted(answer, question, chunks)) findings.push({ reason: "documented_continuity_condition_contradicted" });
+  if (omitsDocumentedContinuousPeriodCondition(answer, question, chunks)) findings.push({ reason: "documented_continuity_condition_omitted" });
   return findings.slice(0, 12);
 }
 
@@ -6502,11 +6625,12 @@ function normativePairForQuantity(sentence: string, claim: TemporalQuantity, pai
   return fallback;
 }
 
-function quantityIsExplicitlyUserProvided(claim: TemporalQuantity, sentence: string, question: string): boolean {
+function quantityIsExplicitlyUserProvided(claim: TemporalQuantity, question: string): boolean {
   const supplied = temporalQuantityMentions(question).some((quantity) => quantity.value === claim.value && quantity.unit === claim.unit);
-  const context = normalizeStructuredEvidence(sentence);
-  return supplied && /\b(?:en tu caso|segun indicas|como indicas|mencionas|señalas|senalas|hace|pasaron|transcurrieron|llevas)\b/.test(context)
-    && !/\b(?:el articulo|la norma|el decreto)\b.{0,50}\b(?:establece|dispone|concede|otorga|exige|preve)\b/.test(context);
+  const context = normalizeStructuredEvidence(claim.clause);
+  const normativeAttribution = /\b(?:el articulo|la norma|el decreto|la ley)\b.{0,100}\b(?:establece|dispone|concede|conceden|otorga|otorgan|exige|preve|permite|reconoce|fija|determina|autoriza|corresponde|garantiza|restringe)\b/.test(context);
+  return supplied && /\b(?:en tu caso|segun indicas|como indicas|mencionas|señalas|senalas|hace|pasaron|transcurrieron|llevas|agotaste|utilizaste|usaste|consumiste|ya utilizaste|ya usaste|ya consumiste)\b/.test(context)
+    && !normativeAttribution;
 }
 
 function hasUnparsedTemporalQuantity(sentence: string): boolean {
@@ -6556,9 +6680,17 @@ function citedNumericClaimsAreSupported(answer: string, chunks: LocalChunk[], qu
   const queryPairs = extractNormArticleAssociations(question);
   const singleQueryPair = queryPairs.length === 1 ? queryPairs[0] : null;
   const questionHasMultipleChoiceOptions = multipleChoiceQuestion || (question.match(/(?:^|\s)[A-E][.)]\s/g) || []).length >= 2;
-  let activePairs: NormArticleAssociation[] = singleQueryPair ? [singleQueryPair] : [];
-  for (const paragraph of answer.split(/\n\s*\n/)) {
-    for (const sentence of paragraph.split(/(?<=[.!?])\s+/)) {
+  let currentParagraph = -1;
+  let activePairs: NormArticleAssociation[] = [];
+  if (documentedTemporalBoundaryIsMisstated(answer, question, chunks)
+    || documentedContinuousPeriodConditionIsContradicted(answer, question, chunks)
+    || omitsDocumentedContinuousPeriodCondition(answer, question, chunks)) return false;
+  for (const { paragraphIndex, sentence, startsListItem } of numericValidationSegments(answer)) {
+      if (paragraphIndex !== currentParagraph) {
+        currentParagraph = paragraphIndex;
+        activePairs = singleQueryPair ? [singleQueryPair] : [];
+      }
+      if (startsListItem) activePairs = singleQueryPair ? [singleQueryPair] : [];
       const sentencePairs = extractNormArticleAssociations(sentence);
       const articleNumbers = extractCitedArticleRefs(sentence);
       if (sentencePairs.length) activePairs = sentencePairs;
@@ -6577,7 +6709,8 @@ function citedNumericClaimsAreSupported(answer: string, chunks: LocalChunk[], qu
       const hasNormativeAttribution = /\b(?:articulo|norma|decreto|ley)\b.{0,100}\b(?:establece|dispone|indica|concede|otorga|reconoce|regula|prev[eé]|fija|determina)\b/.test(normalizedSentence);
       if (hasUnparsedTemporalQuantity(sentence) && (activePairs.length || sentencePairs.length || hasNormativeAttribution)) return false;
       for (const claim of claims) {
-        if (quantityIsExplicitlyUserProvided(claim, sentence, question)) continue;
+        const explicitlyUserProvided = quantityIsExplicitlyUserProvided(claim, question);
+        if (explicitlyUserProvided) continue;
         const targetPair = normativePairForQuantity(sentence, claim, activePairs, singleQueryPair);
         if (!targetPair) {
           // A number in an option, example, or other non-normative sentence is
@@ -6586,10 +6719,11 @@ function citedNumericClaimsAreSupported(answer: string, chunks: LocalChunk[], qu
           if (hasNormativeAttribution) return false;
           continue;
         }
-        if (!normativeArticleSupportsQuantity(claim, targetPair, chunks)
-          && !quantityIsGroundedRemainingCalculation(claim, sentence, question, targetPair, chunks)) return false;
+        const directSupported = normativeArticleSupportsQuantity(claim, targetPair, chunks);
+        const derivedSupported = !directSupported
+          && quantityIsGroundedRemainingCalculation(claim, sentence, question, targetPair, chunks);
+        if (!directSupported && !derivedSupported) return false;
       }
-    }
   }
   return true;
 }
@@ -6958,10 +7092,12 @@ export async function runGroqWorkflow(
     const isComplexRetrieval = isComplexRetrievalQuery(intentQuestionEffective);
     const adaptiveMaxResults = input.maxResults ?? (isComplexRetrieval || parsedQuestion.options.length ? 5 : 3);
     const searchInput = { ...input, maxResults: adaptiveMaxResults, pregunta: intentQuestionEffective };
+    const focusedSingleArticleContext = shouldFocusSingleNormativeArticleContext(questionIntent, parsedQuestion,
+      requestedPrimaryResolution?.targets);
     let retrievedChunks = requestedPrimaryResolution?.targets.length
       ? Array.from(new Map(requestedPrimaryResolution.targets.map(({ chunk }) => [chunk.id, chunk])).values())
       : await searchLocalFragments(searchInput, dominio, documentos, parsedQuestion.optionsText);
-    if (requestedPrimaryResolution?.targets.length === 1) {
+    if (requestedPrimaryResolution?.targets.length === 1 && !focusedSingleArticleContext) {
       const primaryIds = new Set(retrievedChunks.map((chunk) => chunk.id));
       const topicalSupplements = await searchLocalFragments(searchInput, dominio, documentos, parsedQuestion.optionsText);
       retrievedChunks = [...retrievedChunks,

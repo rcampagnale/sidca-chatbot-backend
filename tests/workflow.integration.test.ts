@@ -34,6 +34,8 @@ const paternityV111Real = JSON.parse(await readFile(new URL("./fixtures/decreto-
 const manifestV111Real = JSON.parse(await readFile(new URL("./fixtures/fuentes-chatbot-v1.11-real.json", import.meta.url), "utf8"));
 const genericStructuredComparisonFixture = JSON.parse(await readFile(new URL("./fixtures/comparacion-estructurada-generica-derived.json", import.meta.url), "utf8"));
 const licenseAuthoritiesReal = JSON.parse(await readFile(new URL("./fixtures/regimen-licencias-autoridades-real.json", import.meta.url), "utf8"));
+const groqWindowsNumericDiagnostic = (await readFile(new URL("./fixtures/rag-v371-groq-windows-diagnostic.jsonl", import.meta.url), "utf8"))
+  .trim().split(/\r?\n/).map((line) => JSON.parse(line));
 let now = 1000;
 let contents = source;
 let manifest: any = { version: "1", fuentes: [{ id: "movilidad_docente_decreto_533", dominio: "coberturas", referencia: "Decreto Acuerdo 533/2021 Catamarca", url: "mock://movilidad", activo: true }] };
@@ -1535,13 +1537,13 @@ test("v3.7: las tres consultas interpretativas Cloud Run mantienen como principa
     "El artículo 21 del Decreto 1092/2015 regula el alta médica y el reintegro al servicio.");
   assert.notEqual(second.result.tipo, "respuesta_ia");
   assert.match(second.prompt, /Evidencia normativa principal solicitada[\s\S]*ART[IÍ]CULO 22/);
-  assert.match(second.prompt, /Evidencia complementaria[\s\S]*ART[IÍ]CULO 21/);
-  assert.equal(second.result.error, "unsupported_main_evidence_rejected");
+  assert.doesNotMatch(second.prompt, /Evidencia complementaria[\s\S]*ART[IÍ]CULO 21/);
+  assert.equal(second.result.error, "unsupported_normative_citation_rejected");
   assert.doesNotMatch(second.result.respuesta, /El artículo 21 del Decreto 1092\/2015 regula/);
 
   const thirdQuestion = "Segun el articulo 30 del Decreto 1092/2015, si agote los quince dias de licencia remunerada por atencion familiar y mi familiar sigue necesitando cuidados, que alternativas tengo?";
   const third = await runWithSources(thirdQuestion, sources, { "mock://v37-principal": licenseV111Real },
-    "El artículo 30 permite hasta 15 días corridos de licencia por año para la atención personal de un miembro del grupo familiar. Puede ampliarse hasta 45 días corridos adicionales sin goce de haberes; en casos excepcionales, puede extenderse hasta la finalización del calendario escolar con informe de Junta Médica y del Área de Asistencia Social.");
+    "El artículo 30 permite hasta 15 días corridos de licencia por año para la atención personal de un miembro del grupo familiar. Puede ampliarse hasta 45 días corridos adicionales sin goce de haberes; en casos excepcionales, puede extenderse hasta la finalización del calendario escolar por períodos continuos, con informe de Junta Médica y del Área de Asistencia Social.");
   assert.equal(third.result.tipo, "respuesta_ia", third.result.error || third.result.respuesta);
   assert.match(third.prompt, /Evidencia normativa principal solicitada[\s\S]*ART[IÍ]CULO 30/);
   assert.match(third.prompt, /quince \(15\) días corridos[\s\S]*cuarenta y cinco \(45\) días corridos más sin goce de haberes/);
@@ -1603,6 +1605,109 @@ test("v3.7 final: el artículo 22 distingue el plazo de períodos discontinuos d
     "El artículo 22 establece que, para períodos discontinuos, deben pasar tres años sin uso. Como te reintegraste hace dos años, resta un año para completar el plazo máximo aplicable.");
   assert.notEqual(wrongCalculation.result.tipo, "respuesta_ia");
   assert.equal(wrongCalculation.result.error, "unsupported_normative_citation_rejected");
+});
+
+test("v3.7.1: reproduce las tres respuestas originales de Groq y corrige los falsos positivos sin aceptar contradicciones", async () => {
+  assert.equal(groqWindowsNumericDiagnostic.length, 3);
+  assert.deepEqual(groqWindowsNumericDiagnostic.map((record: any) => record.case), [1, 2, 3]);
+  const sourceUrl = "mock://v371-real-responses";
+  const sources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo Nº 1092/2015 – Régimen de Licencias Docentes", url: sourceUrl, activo: true }];
+  const diagnostics: string[] = [];
+  let case2Diagnostics: string[] = [];
+  let case3Diagnostics: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...values: unknown[]) => diagnostics.push(values.map((value) => String(value)).join(" "));
+  try {
+    const [case1, case2, case3] = groqWindowsNumericDiagnostic;
+    const rawAnswer = (record: any) => record.rawGroqResponsesBeforeValidation[0].response as string;
+    assert.ok(rawAnswer(case1).includes("Artículo\u202F22"), "se conserva el espacio Unicode estrecho de la respuesta original");
+    assert.ok(rawAnswer(case2).includes("**Acumulación**"), "se conserva el Markdown original");
+    assert.ok(rawAnswer(case3).includes("**Ampliación excepcional**"), "se conserva el Markdown original");
+    assert.match(case1.contextSentToGroq, /Consulta del docente:[\s\S]*articulo 22/i);
+
+    const first = await runWithSources(case1.query, sources, { [sourceUrl]: licenseV111Real }, rawAnswer(case1));
+    assert.equal(first.generated, true);
+    assert.equal(first.result.tipo, "respuesta_ia", `${first.result.error || first.result.respuesta} ${diagnostics.join("\n")}`);
+    assert.equal(first.result.origen, "groq_rag");
+    assert.match(first.result.respuesta, /cinco \(5\) años/);
+    assert.match(first.result.respuesta, /reincorporado hace dos años/);
+    const contextBlocks = (prompt: string) => prompt.split(/(?=### Fragmento \d+)/).filter((block) => block.includes("### Fragmento"));
+    const firstBlocks = contextBlocks(first.prompt);
+    assert.equal(firstBlocks.length, 2);
+    assert.ok(firstBlocks.some((block) => /Artículo\/s: 22/.test(block)));
+    assert.ok(firstBlocks.some((block) => /Artículo\/s: 20/.test(block)));
+    assert.doesNotMatch(first.prompt, /Tipo: resumen/);
+
+    const case2DiagnosticStart = diagnostics.length;
+    const second = await runWithSources(case2.query, sources, { [sourceUrl]: licenseV111Real }, rawAnswer(case2));
+    case2Diagnostics = diagnostics.slice(case2DiagnosticStart);
+    assert.equal(second.generated, true);
+    assert.equal(second.result.origen, "local_rag_fallback");
+    assert.equal(second.result.error, "unsupported_normative_citation_rejected");
+    assert.doesNotMatch(second.result.respuesta, /más de 3 años/);
+    assert.match(second.result.respuesta, /ART[IÍ]CULO 22/);
+    const secondBlocks = contextBlocks(second.prompt);
+    assert.equal(secondBlocks.length, 2);
+    assert.ok(secondBlocks.some((block) => /Artículo\/s: 22/.test(block)));
+    assert.ok(secondBlocks.some((block) => /Artículo\/s: 20/.test(block)));
+    assert.doesNotMatch(second.prompt, /Artículo\/s: 21|Artículo\/s: 16|Tipo: resumen/);
+
+    const correctThreshold = await runWithSources(case2.query, sources, { [sourceUrl]: licenseV111Real },
+      "El artículo 22 establece que los períodos discontinuos se acumulan siempre que entre ellos no medie un término de tres años sin haber hecho uso de licencias; si transcurre ese lapso, los períodos anteriores no serán considerados y el docente tendrá derecho al lapso total.");
+    assert.equal(correctThreshold.result.tipo, "respuesta_ia", correctThreshold.result.error || correctThreshold.result.respuesta);
+    const invertedThreshold = await runWithSources(case2.query, sources, { [sourceUrl]: licenseV111Real },
+      "El artículo 22 establece que, si no transcurre el término de tres años sin uso entre períodos discontinuos, los anteriores no serán considerados y el docente recupera el lapso total.");
+    assert.notEqual(invertedThreshold.result.tipo, "respuesta_ia");
+
+    const article20Question = "Explica los plazos del artículo 20 del Decreto 1092/2015.";
+    const validArticle20 = await runWithSources(article20Question, sources, { [sourceUrl]: licenseV111Real },
+      "El artículo 20 establece un (1) año con goce íntegro de haberes, seis (6) meses más con el cincuenta por ciento (50%) de haberes y seis (6) meses sin goce de haberes.");
+    assert.equal(validArticle20.result.tipo, "respuesta_ia", validArticle20.result.error || validArticle20.result.respuesta);
+    const swappedArticle20 = await runWithSources(article20Question, sources, { [sourceUrl]: licenseV111Real },
+      "El artículo 20 establece un (1) año sin goce de haberes, seis (6) meses más con goce íntegro y seis (6) meses con el cincuenta por ciento (50%) de haberes.");
+    assert.notEqual(swappedArticle20.result.tipo, "respuesta_ia");
+
+    const continuityQuestion = "¿Qué excepción contempla el artículo 30 del Decreto 1092/2015 para extender la licencia hasta el calendario escolar?";
+    for (const wrongCondition of [
+      "El artículo 30 permite excepcionalmente extenderla hasta la finalización del calendario escolar por períodos discontinuos, con informe de Junta Médica y Asistencia Social.",
+      "El artículo 30 permite excepcionalmente extenderla hasta la finalización del calendario escolar; no es necesario que los períodos sean continuos.",
+    ]) {
+      const contradictedContinuity = await runWithSources(continuityQuestion, sources, { [sourceUrl]: licenseV111Real }, wrongCondition);
+      assert.notEqual(contradictedContinuity.result.tipo, "respuesta_ia");
+      assert.equal(contradictedContinuity.result.error, "unsupported_normative_citation_rejected");
+    }
+
+    const userQuantityQuestion = "Si ya agoté 45 días de licencia del artículo 30 del Decreto 1092/2015, ¿qué plazo remunerado establece?";
+    const wronglyAttributedUserQuantity = await runWithSources(userQuantityQuestion, sources, { [sourceUrl]: licenseV111Real },
+      "En tu caso, agotaste 45 días, pero el artículo 30 permite hasta 45 días remunerados por año.");
+    assert.notEqual(wronglyAttributedUserQuantity.result.tipo, "respuesta_ia");
+    assert.equal(wronglyAttributedUserQuantity.result.error, "unsupported_normative_citation_rejected");
+
+    const case3DiagnosticStart = diagnostics.length;
+    const third = await runWithSources(case3.query, sources, { [sourceUrl]: licenseV111Real }, rawAnswer(case3));
+    case3Diagnostics = diagnostics.slice(case3DiagnosticStart);
+    assert.equal(third.generated, true);
+    assert.equal(third.result.origen, "local_rag_fallback");
+    assert.equal(third.result.error, "unsupported_normative_citation_rejected");
+    assert.doesNotMatch(third.result.respuesta, /hasta el final del calendario escolar/);
+    const thirdBlocks = contextBlocks(third.prompt);
+    assert.equal(thirdBlocks.length, 1);
+    assert.match(thirdBlocks[0], /Artículo\/s: 30/);
+    assert.doesNotMatch(third.prompt, /Tipo: resumen/);
+  } finally {
+    console.warn = originalWarn;
+  }
+  const warning2 = case2Diagnostics.find((entry) => entry.includes("unsupported_normative_citation_rejected") && entry.includes('"article":"20"'));
+  assert.equal(warning2, undefined, "las cantidades del artículo 20 correctamente vinculadas a su condición no deben producir falsos positivos");
+  const diagnostic2 = case2Diagnostics.find((entry) => entry.includes("documented_temporal_boundary_misstated"));
+  assert.ok(diagnostic2, "la respuesta del caso 2 debe rechazarse por cambiar el umbral exacto a 'más de tres años'");
+  const warning3 = case3Diagnostics.find((entry) => entry.includes("documented_continuity_condition_omitted"));
+  assert.ok(warning3);
+  const warning3Details = JSON.parse(warning3.slice(warning3.indexOf("{")));
+  assert.deepEqual(warning3Details.unsupported_numeric_claims, [{ reason: "documented_continuity_condition_omitted" }],
+    "la repetición de los quince días aportados por el usuario no debe aparecer como cifra normativa inválida");
+  assert.ok(warning3.includes("documented_continuity_condition_omitted"), "el caso 3 conserva la condición de períodos continuos para la ampliación excepcional");
+  assert.match(groqWindowsNumericDiagnostic[2].contextSentToGroq, /ART[IÍ]CULO 30/);
 });
 
 test("v3.7 final: asocia cantidades y condiciones por segmento aun dentro de una misma oración", async () => {
