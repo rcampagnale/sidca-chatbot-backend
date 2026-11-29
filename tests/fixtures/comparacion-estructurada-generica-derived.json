@@ -1,0 +1,35 @@
+{
+  "nota_fixture": "Proyección de campos estructurados para probar el comparador genérico; contenido normativo literal copiado de regimen_licencias_docentes.json.",
+  "registros": [
+    {
+      "articulo": 13,
+      "contenido": "[ARTÍCULO 13°]\nARTÍCULO 13°.- La licencia ordinaria para descanso anual, se acordará por año calendario vencido, durante un período de treinta y cinco (35) días corridos, con goce íntegro de haberes, siendo obligatoria su concesión y utilización, de acuerdo con las siguientes normas:\na) El Personal Docente, equipo de Conducción y Supervisión usará esta licencia desde el primer día hábil del receso de la actividad escolar, «común o especial» hasta la iniciación del período escolar según su calendario.\nb) Para el caso del equipo de Conducción y Supervisión, su otorgamiento se efectuará conforme a las necesidades de servicio y será dispuesta por las autoridades competentes. Podrá ser transferida al año siguiente únicamente cuando concurran circunstancias fundadas en razones de servicio que hagan imprescindible adoptar esta medida. No podrá aplazarse la licencia del docente por más de un (1) año.\nc) La licencia del personal que contempla los incisos a) y b), solamente podrá interrumpirse por las siguientes causas:\n1.\tEnfermedad del Docente.\n2.\tRazones de Servicio.\n3.\tDuelo.\nd) Los Directores de Nivel y Modalidades, al solicitar la licencia por vacaciones y conceder la del personal nombrado en los incisos a) y b), cuidarán de distribuir los turnos en forma de que el Establecimiento no carezca de personal durante el receso escolar. La distribución de los turnos será comunicada a la Superioridad quince (15) días antes del período de receso de la actividad escolar.",
+      "datos_estructurados": {
+        "tipo_licencia": "licencia anual ordinaria",
+        "ambito": "docente",
+        "articulo": "13",
+        "norma": "1092/2015",
+        "plazo_ordinario": {
+          "dias": 35,
+          "unidad": "corridos"
+        },
+        "goce_haberes": "integro"
+      }
+    },
+    {
+      "articulo": 31,
+      "contenido": "[ARTÍCULO 31°]\nARTÍCULO 31°.- El docente tiene derecho a licencias remuneradas por el término de quince (15) días corridos continuados para contraer matrimonio.\nEsta licencia debe solicitarse de modo que la fecha del casamiento quede comprendida en el período de aquella. En la solicitud se dejará constancia de la fecha de casamiento, con carácter de declaración jurada.\nAcreditará su nuevo estado dentro de los diez (10) días de finalizada la misma con la partida expedida por el Registro Civil.\nNo se requiere antigüedad determinada para tener derecho a esta licencia.\nEl personal docente tendrá derecho a un (1) día, con goce íntegro de haberes, para completar la tramitación del examen médico prenupcial.\nPOR AISLAMIENTO",
+      "datos_estructurados": {
+        "tipo_licencia": "matrimonio",
+        "ambito": "docente",
+        "articulo": "31",
+        "norma": "1092/2015",
+        "plazo_ordinario": {
+          "dias": 15,
+          "unidad": "corridos"
+        },
+        "goce_haberes": "remunerada"
+      }
+    }
+  ]
+}
