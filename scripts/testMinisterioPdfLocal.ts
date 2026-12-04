@@ -133,7 +133,8 @@ const run = async () => {
       cargaHoraria: "24",
       token: "token-prueba-ministerio-xxii-congreso",
       institucionOrganizadora: "sidca",
-      tipoActividad: "CONGRESO",
+      tipoActividad:
+        "XXII CONGRESO POLÍTICO EDUCATIVO DE LA CONFEDERACIÓN DE EDUCADORES ARGENTINOS (CEA) - EDUCACIÓN PÚBLICA Y DEMOCRACIA",
       modalidad: "Presencial",
       fechaInicio: "2026-10-07",
       fechaFin: "2026-10-08",
@@ -193,7 +194,7 @@ const run = async () => {
   console.log(`Páginas: ${paginas}`);
   console.log(`Tamaño: ${buffer.length} bytes`);
   console.log("Instituciones renderizadas: SIDCA + ITM + legacy sin institución");
-  console.log("Caso XXII Congreso: título largo renderizado sin invadir Y=408");
+  console.log("Caso XXII Congreso: actividad de dos líneas + título de tres líneas sin invadir Y=408");
   console.log("Texto de auspicio personalizado: página 1");
   console.log("QR página 1: https://sidcagremio.com/validar-certificado/TEST-MINISTERIO/token-prueba-ministerio-001");
 };

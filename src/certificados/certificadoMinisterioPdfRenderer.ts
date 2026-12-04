@@ -186,6 +186,7 @@ export const ajustarTexto = (
     interlineado: number;
     bold?: boolean;
     cortePreferido?: string;
+    mensajeError?: string;
   }
 ): TextoAjustado => {
   const valor = texto(contenido);
@@ -217,7 +218,10 @@ export const ajustarTexto = (
     }
   }
 
-  throw new Error("El texto no entra en la caja oficial del certificado Ministerio.");
+  throw new Error(
+    opciones.mensajeError ||
+      "El texto no entra en la caja oficial del certificado Ministerio."
+  );
 };
 
 const dibujarTexto = (
@@ -312,6 +316,8 @@ const calcularEspaciadoCuerpoMinisterioPdf = ({
 
   return { gapAfterTitle, gapBetweenBlocks, cuerpoBottom, compactado: compactar };
 };
+
+const MARGEN_ACTIVIDAD_TITULO = 4;
 
 const fechaCorta = (valor: unknown) => {
   const fecha = texto(valor);
@@ -584,6 +590,7 @@ export async function renderCertificadoMinisterioPdfPage(
     minimo: s(doc, 11),
     maxLineas: 2,
     interlineado: 1.15,
+    mensajeError: `Certificado ${referenciaCertificado(emision)}: el nombre del participante excede el espacio disponible del Modelo Ministerio.`,
   });
   dibujarTexto(
     doc,
@@ -597,8 +604,9 @@ export async function renderCertificadoMinisterioPdfPage(
     ancho: s(doc, 672),
     inicial: s(doc, 11.5),
     minimo: s(doc, 10.5),
-    maxLineas: 1,
+    maxLineas: 2,
     interlineado: 1.2,
+    mensajeError: `Certificado ${referenciaCertificado(emision)}: el tipo de actividad excede el espacio disponible del Modelo Ministerio.`,
   });
   dibujarTexto(doc, actividad, x(doc, 85), y(doc, coordenadas.actividad) - actividad.height / 2, s(doc, 672));
 
@@ -611,6 +619,7 @@ export async function renderCertificadoMinisterioPdfPage(
     maxLineas: 3,
     interlineado: 1.1,
     bold: true,
+    mensajeError: `Certificado ${referenciaCertificado(emision)}: el título excede el espacio disponible del Modelo Ministerio.`,
   });
 
   const bloques = [
@@ -666,7 +675,10 @@ export async function renderCertificadoMinisterioPdfPage(
   // del cuerpo. Su altura real depende de si entra en una, dos o tres líneas.
   const limiteSuperiorDictado =
     y(doc, coordenadas.titulo) + titulo.height + espaciado.gapAfterTitle;
-  const limiteInferiorTitulo = y(doc, coordenadas.actividad + 11.5);
+  const limiteInferiorTitulo =
+    y(doc, coordenadas.actividad) +
+    actividad.height / 2 +
+    y(doc, MARGEN_ACTIVIDAD_TITULO);
   const tituloTop =
     limiteInferiorTitulo +
     (limiteSuperiorDictado - limiteInferiorTitulo - titulo.height) / 2;

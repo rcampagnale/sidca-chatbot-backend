@@ -174,6 +174,13 @@ const main = async () => {
   )}/trabajosPdf/${encodeURIComponent(jobId)}`;
 
   const inicio = Date.now();
+  let objectName = "";
+  let archivo: any = null;
+  let salida: any = null;
+  let documento: any = null;
+  let cierre: Promise<void> | null = null;
+  let errorCierre: any = null;
+  let streamCreado = false;
 
   try {
     // 2. En marcha.
@@ -256,29 +263,43 @@ const main = async () => {
     // La ruta lleva el segmento cuando lo hay. Tiene que coincidir exactamente
     // con la que arma el backend en pdfSegmentoObjectName(): el endpoint de
     // descarga rechaza cualquier objeto que no sea el determinístico.
-    const objectName = segmentoId
+    objectName = segmentoId
       ? `certificados-pdf/${cursoId}/${segmentoId}/${jobId}.pdf`
       : `certificados-pdf/${cursoId}/${jobId}.pdf`;
     const storage = new Storage();
-    const archivo = storage.bucket(bucketNombre).file(objectName);
+    archivo = storage.bucket(bucketNombre).file(objectName);
 
-    const salida = archivo.createWriteStream({
+    salida = archivo.createWriteStream({
       contentType: "application/pdf",
       metadata: { cacheControl: "private, max-age=0, no-transform" },
     });
+    streamCreado = true;
 
-    const documento = new PDFDocument({
+    documento = new PDFDocument({
       autoFirstPage: false,
       size: "A4",
       layout: "landscape",
       margin: 0,
     });
 
+    // Si PDFKit falla de forma asíncrona, el error debe cerrar también el
+    // stream de Storage para que el Job entre inmediatamente en su cleanup.
+    documento.once("error", (error: Error) => {
+      if (salida && !salida.destroyed) salida.destroy(error);
+    });
+
     // El fallo del stream se captura acá y se relanza al esperar el cierre:
     // sin esto un error de Storage sería un unhandled rejection.
-    const cierre = new Promise<void>((resolve, reject) => {
+    cierre = new Promise<void>((resolve, reject) => {
       salida.once("finish", resolve);
+      salida.once("close", resolve);
       salida.once("error", reject);
+    });
+    // El cierre puede fallar mientras todavía se renderizan páginas. Este
+    // handler consume la rejection; el error se vuelve a lanzar al verificar
+    // errorCierre dentro del flujo principal.
+    cierre.catch((error) => {
+      errorCierre = error;
     });
 
     documento.pipe(salida);
@@ -286,7 +307,9 @@ const main = async () => {
     let ultimaEscritura = 0;
 
     for (let indice = 0; indice < total; indice += 1) {
+      if (errorCierre) throw errorCierre;
       await renderCertificadoPdfPage(documento, emisiones[indice]);
+      if (errorCierre) throw errorCierre;
 
       const procesados = indice + 1;
       const ahora = Date.now();
@@ -367,7 +390,7 @@ const main = async () => {
 
     console.error("[certificados-pdf-job] error", error);
 
-    await actualizarTrabajo(rutaTrabajo, {
+    const registrarError = actualizarTrabajo(rutaTrabajo, {
       estado: ESTADO_ERROR,
       error: mensaje,
       finalizadoEn: new Date(),
@@ -375,6 +398,34 @@ const main = async () => {
     }).catch((fallo) => {
       console.error("[certificados-pdf-job] no se pudo registrar el error", fallo);
     });
+
+    const causa = error instanceof Error ? error : new Error(mensaje);
+    try {
+      if (documento && !documento.destroyed) documento.destroy(causa);
+    } catch (fallo) {
+      console.error("[certificados-pdf-job] no se pudo destruir el PDF", fallo);
+    }
+    try {
+      if (salida && !salida.destroyed) salida.destroy(causa);
+    } catch (fallo) {
+      console.error("[certificados-pdf-job] no se pudo destruir el stream", fallo);
+    }
+
+    if (cierre) {
+      await cierre.catch((fallo) => {
+        console.error("[certificados-pdf-job] cierre abortado", fallo);
+      });
+    }
+
+    // Un stream abortado puede haber creado un objeto parcial. Se elimina
+    // antes de salir para que el endpoint nunca entregue un PDF incompleto.
+    if (streamCreado && archivo) {
+      await archivo.delete({ ignoreNotFound: true }).catch((fallo: any) => {
+        console.error("[certificados-pdf-job] no se pudo eliminar el PDF parcial", fallo);
+      });
+    }
+
+    await registrarError;
 
     throw error;
   }
