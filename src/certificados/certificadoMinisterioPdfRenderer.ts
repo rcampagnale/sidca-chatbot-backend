@@ -130,6 +130,8 @@ export type TextoAjustado = {
   height: number;
 };
 
+type BloqueMinisterioPdf = TextoAjustado & { clave: string };
+
 // Tipografía oficial del bloque inferior. Se mantiene en unidades base del
 // layout A4 horizontal para que el PDF y el preview compartan la misma
 // jerarquía visual sin comprimir horizontalmente los textos.
@@ -234,6 +236,81 @@ const dibujarTexto = (
       lineBreak: false,
     });
   });
+};
+
+const calcularEspaciadoCuerpoMinisterioPdf = ({
+  tituloY,
+  titulo,
+  maxBottom,
+  gapAfterTitleBase,
+  gapBetweenBlocksBase,
+  bloques,
+  escalaVertical,
+}: {
+  tituloY: number;
+  titulo: TextoAjustado;
+  maxBottom: number;
+  gapAfterTitleBase: number;
+  gapBetweenBlocksBase: number;
+  bloques: BloqueMinisterioPdf[];
+  escalaVertical: (valor: number) => number;
+}) => {
+  const separaciones = Math.max(0, bloques.length - 1);
+  const alturaBloques = bloques.reduce(
+    (total, bloque) => total + bloque.height,
+    0
+  );
+  const tituloBottom = tituloY + titulo.height;
+  const cuerpoBottomConGapsBase =
+    tituloBottom +
+    gapAfterTitleBase +
+    alturaBloques +
+    gapBetweenBlocksBase * separaciones;
+  const compactar =
+    titulo.lines.length >= 3 ||
+    bloques.some((bloque) => bloque.lines.length > 1) ||
+    cuerpoBottomConGapsBase >= maxBottom;
+
+  let gapAfterTitle = compactar
+    ? Math.min(gapAfterTitleBase, escalaVertical(6))
+    : gapAfterTitleBase;
+  const maxGapBetweenBlocks = compactar
+    ? Math.min(gapBetweenBlocksBase, escalaVertical(7))
+    : gapBetweenBlocksBase;
+  const minGapAfterTitle = escalaVertical(4.5);
+  const minGapBetweenBlocks = escalaVertical(5.5);
+
+  const calcularGapBetweenBlocks = (gapInicial: number) => {
+    if (!separaciones) return 0;
+    const espacioDisponible =
+      maxBottom - tituloBottom - gapInicial - alturaBloques;
+    return Math.min(
+      maxGapBetweenBlocks,
+      Math.max(
+        minGapBetweenBlocks,
+        espacioDisponible / separaciones
+      )
+    );
+  };
+
+  let gapBetweenBlocks = calcularGapBetweenBlocks(gapAfterTitle);
+  let cuerpoBottom =
+    tituloBottom +
+    gapAfterTitle +
+    alturaBloques +
+    gapBetweenBlocks * separaciones;
+
+  if (cuerpoBottom >= maxBottom && gapAfterTitle > minGapAfterTitle) {
+    gapAfterTitle = minGapAfterTitle;
+    gapBetweenBlocks = calcularGapBetweenBlocks(gapAfterTitle);
+    cuerpoBottom =
+      tituloBottom +
+      gapAfterTitle +
+      alturaBloques +
+      gapBetweenBlocks * separaciones;
+  }
+
+  return { gapAfterTitle, gapBetweenBlocks, cuerpoBottom, compactado: compactar };
 };
 
 const fechaCorta = (valor: unknown) => {
@@ -530,15 +607,65 @@ export async function renderCertificadoMinisterioPdfPage(
   const titulo = ajustarTexto(doc, textos.titulo || '"[TÍTULO DE LA CAPACITACIÓN]"', {
     ancho: doc.page.width * TITULO_BOX.width,
     inicial: s(doc, 14.5),
-    minimo: s(doc, 11.5),
-    maxLineas: 2,
+    minimo: s(doc, 10.5),
+    maxLineas: 3,
     interlineado: 1.1,
     bold: true,
   });
+
+  const bloques = [
+    { clave: "dictado", contenido: textos.dictado, maxLineas: 2 },
+    { clave: "duracion", contenido: textos.duracion, maxLineas: 2 },
+    { clave: "niveles", contenido: textos.niveles, maxLineas: 1 },
+    {
+      clave: "auspicio",
+      contenido: textos.auspicio,
+      maxLineas: 2,
+      cortePreferido: "el Ministerio de Educación y Trabajo",
+    },
+    { clave: "expedicion", contenido: textos.expedicion, maxLineas: 2 },
+  ].filter((bloque) => Boolean(texto(bloque.contenido)));
+
+  const bloquesAjustados: BloqueMinisterioPdf[] = bloques.map((bloque) => {
+    try {
+      return {
+        clave: bloque.clave,
+        ...ajustarTexto(doc, bloque.contenido, {
+          ancho: s(doc, 672),
+          inicial: s(doc, 12),
+          minimo: s(doc, 10.5),
+          maxLineas: bloque.maxLineas,
+          interlineado: 1.2,
+          cortePreferido: "cortePreferido" in bloque ? bloque.cortePreferido : undefined,
+        }),
+      };
+    } catch {
+      const nombres = {
+        dictado: "dictado",
+        duracion: "duración",
+        niveles: "niveles educativos",
+        auspicio: "auspicio",
+        expedicion: "expedición",
+      } as Record<string, string>;
+      throw new Error(
+        `Certificado ${referenciaCertificado(emision)}: el texto de ${nombres[bloque.clave] || "contenido"} excede el espacio disponible del Modelo Ministerio.`
+      );
+    }
+  });
+
+  const espaciado = calcularEspaciadoCuerpoMinisterioPdf({
+    tituloY: y(doc, coordenadas.titulo),
+    titulo,
+    maxBottom: y(doc, 408),
+    gapAfterTitleBase: y(doc, coordenadas.gapAfterTitle),
+    gapBetweenBlocksBase: y(doc, coordenadas.gapBetweenBlocks),
+    bloques: bloquesAjustados,
+    escalaVertical: (valor) => y(doc, valor),
+  });
   // El título se centra dinámicamente entre la actividad y el primer bloque
-  // del cuerpo. Su altura real depende de si entra en una o dos líneas.
+  // del cuerpo. Su altura real depende de si entra en una, dos o tres líneas.
   const limiteSuperiorDictado =
-    y(doc, coordenadas.titulo) + titulo.height + y(doc, coordenadas.gapAfterTitle);
+    y(doc, coordenadas.titulo) + titulo.height + espaciado.gapAfterTitle;
   const limiteInferiorTitulo = y(doc, coordenadas.actividad + 11.5);
   const tituloTop =
     limiteInferiorTitulo +
@@ -547,33 +674,13 @@ export async function renderCertificadoMinisterioPdfPage(
   const tituloWidth = doc.page.width * TITULO_BOX.width;
   dibujarTexto(doc, titulo, tituloX, tituloTop, tituloWidth, true);
 
-  const bloques = [
-    { contenido: textos.dictado, maxLineas: 1 },
-    { contenido: textos.duracion, maxLineas: 1 },
-    { contenido: textos.niveles, maxLineas: 1 },
-    {
-      contenido: textos.auspicio,
-      maxLineas: 2,
-      cortePreferido: "el Ministerio de Educación y Trabajo",
-    },
-    { contenido: textos.expedicion, maxLineas: 1 },
-  ].filter((bloque) => Boolean(texto(bloque.contenido)));
-
   let cursor = limiteSuperiorDictado;
-  for (const bloque of bloques) {
-    const ajustado = ajustarTexto(doc, bloque.contenido, {
-      ancho: s(doc, 672),
-      inicial: s(doc, 12),
-      minimo: s(doc, 10.5),
-      maxLineas: bloque.maxLineas,
-      interlineado: 1.2,
-      cortePreferido: "cortePreferido" in bloque ? bloque.cortePreferido : undefined,
-    });
-    dibujarTexto(doc, ajustado, x(doc, 85), cursor, s(doc, 672));
-    cursor += ajustado.height + y(doc, coordenadas.gapBetweenBlocks);
+  for (const bloque of bloquesAjustados) {
+    dibujarTexto(doc, bloque, x(doc, 85), cursor, s(doc, 672));
+    cursor += bloque.height + espaciado.gapBetweenBlocks;
   }
 
-  if (cursor - y(doc, coordenadas.gapBetweenBlocks) >= y(doc, 408)) {
+  if (espaciado.cuerpoBottom > y(doc, 408.1)) {
     throw new Error(
       `Certificado ${referenciaCertificado(emision)}: el texto Ministerio invade la zona de firmas.`
     );

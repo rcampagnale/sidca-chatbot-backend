@@ -50,12 +50,38 @@ const firmantesMinisterio = [
   },
 ];
 
-const crearEmision = ({ titulo, cargaHoraria, token, institucionOrganizadora, textoAuspicio }: {
+const crearEmision = ({
+  titulo,
+  cargaHoraria,
+  token,
+  institucionOrganizadora,
+  textoAuspicio,
+  tipoActividad = "CURSO",
+  modalidad = "HÍBRIDO",
+  fechaInicio = "2026-08-07",
+  fechaFin = "2026-08-15",
+  localidad = "SAN FERNANDO DEL VALLE",
+  departamento = "CAPITAL",
+  niveles = ["SUPERIOR", "INICIAL", "SECUNDARIO", "PRIMARIO"],
+  textoEvaluacion = "y el correspondiente trabajo de evaluación.",
+  resolucion = "RESOL-2026-35-E-CAT-SICE#MET",
+  fecha = "2026-10-14",
+}: {
   titulo: string;
   cargaHoraria: string;
   token: string;
   institucionOrganizadora?: "sidca" | "itm";
   textoAuspicio?: string;
+  tipoActividad?: string;
+  modalidad?: string;
+  fechaInicio?: string;
+  fechaFin?: string;
+  localidad?: string;
+  departamento?: string;
+  niveles?: string[];
+  textoEvaluacion?: string;
+  resolucion?: string;
+  fecha?: string;
 }) => ({
   cursoId: "TEST-MINISTERIO",
   token,
@@ -69,19 +95,19 @@ const crearEmision = ({ titulo, cargaHoraria, token, institucionOrganizadora, te
     institucionCertificado: "ministerio",
     ...(institucionOrganizadora ? { institucionOrganizadora } : {}),
     layoutVersion: "ministerio-v1",
-    tipoActividad: "CURSO",
+    tipoActividad,
     titulo,
-    modalidad: "HÍBRIDO",
-    fechaInicio: "2026-08-07",
-    fechaFin: "2026-08-15",
-    localidad: "SAN FERNANDO DEL VALLE",
-    departamento: "CAPITAL",
+    modalidad,
+    fechaInicio,
+    fechaFin,
+    localidad,
+    departamento,
     cargaHoraria,
-    niveles: ["SUPERIOR", "INICIAL", "SECUNDARIO", "PRIMARIO"],
-    textoEvaluacion: "y el correspondiente trabajo de evaluación.",
+    niveles,
+    textoEvaluacion,
     ...(textoAuspicio !== undefined ? { textoAuspicio } : {}),
-    resolucion: "RESOL-2026-35-E-CAT-SICE#MET",
-    fecha: "2026-10-14",
+    resolucion,
+    fecha,
     firmantesMinisterio,
   },
 });
@@ -100,6 +126,21 @@ const run = async () => {
       institucionOrganizadora: "sidca",
       textoAuspicio:
         "Este evento de capacitación, fortalecimiento y actualización docente fue auspiciado por el Ministerio de Educación y Trabajo, a través de Resolución",
+    }),
+    crearEmision({
+      titulo:
+        "XXII Congreso Político Educativo de la Confederación de Educadores Argentinos (CEA), denominado “Educación pública, memoria y sindicalismo: Balances y horizontes en disputa. Estado y Democracia a 50 años de la Dictadura Cívico-Militar”",
+      cargaHoraria: "24",
+      token: "token-prueba-ministerio-xxii-congreso",
+      institucionOrganizadora: "sidca",
+      tipoActividad: "CONGRESO",
+      modalidad: "Presencial",
+      fechaInicio: "2026-10-07",
+      fechaFin: "2026-10-08",
+      localidad: "General Pacheco, Tigre, Provincia de Buenos Aires",
+      departamento: "",
+      resolucion: "RES-2026-33-E-CAT-SICE#MET",
+      fecha: "2026-12-04",
     }),
     crearEmision({
       titulo:
@@ -146,12 +187,13 @@ const run = async () => {
   const buffer = fs.readFileSync(output);
   const paginas = contarPaginas(buffer);
   if (!buffer.length) throw new Error("El PDF local quedó vacío.");
-  if (paginas !== 3) throw new Error(`Se esperaban 3 páginas y se generaron ${paginas}.`);
+  if (paginas !== 4) throw new Error(`Se esperaban 4 páginas y se generaron ${paginas}.`);
 
   console.log(`PDF generado: ${output}`);
   console.log(`Páginas: ${paginas}`);
   console.log(`Tamaño: ${buffer.length} bytes`);
   console.log("Instituciones renderizadas: SIDCA + ITM + legacy sin institución");
+  console.log("Caso XXII Congreso: título largo renderizado sin invadir Y=408");
   console.log("Texto de auspicio personalizado: página 1");
   console.log("QR página 1: https://sidcagremio.com/validar-certificado/TEST-MINISTERIO/token-prueba-ministerio-001");
 };
