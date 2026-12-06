@@ -13,10 +13,18 @@ export function normalizeNorm(value: string): string {
   return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\b(?:nro?\.?|numero)\s*/g, "").replace(/\s+/g, " ").replace(/(\d)\.(\d{3})\b/g, "$1$2").replace(/\/(\d{2})\b/g, (_m, yy: string) => `/20${yy}`).trim();
 }
 
+function normalizeNormativeSlashWords(value: string): string {
+  const normativeLabel = String.raw`(?:decreto\s*[-–]\s*ley|decreto\s+ley|ley(?:\s+(?:nacional|provincial))?|decreto(?:\s+(?:acuerdo|ecyt))?|dcto\.?\s*acdo\.?|resoluci[oó]n(?:\s+(?:nacional|provincial))?)`;
+  const numberPrefix = String.raw`\s*(?:(?:n(?:ro)?|numero)\s*(?:[º°ª]\.?|\.\s*[º°ª]?|)?\s*)?\d[\d.]*`;
+  const pattern = new RegExp(`\\b(${normativeLabel}${numberPrefix})\\s+barra\\s+(\\d{2,4})\\b`, "gi");
+  return value.replace(pattern, "$1/$2");
+}
+
 export function parseNormativeReferences(value: string): NormativeReference[] {
   const references: NormativeReference[] = [];
-  const pattern = /\b(ley(?:\s+(?:nacional|provincial))?|decreto(?:\s*[-–]\s*ley|\s+acuerdo|\s+ecyt)?|dcto\.?\s*acdo\.?|resoluci[oó]n(?:\s+(?:nacional|provincial))?)\s*(?:(?:n(?:ro)?|numero)\s*(?:[º°ª]\.?|\.\s*[º°ª]?|)?\s*)?(\d[\d.]*(?:\s*\/\s*\d{2,4})?)/gi;
-  for (const match of value.matchAll(pattern)) {
+  const normalizedValue = normalizeNormativeSlashWords(value);
+  const pattern = /\b(ley(?:\s+(?:nacional|provincial))?|decreto(?:\s*[-–]\s*ley|\s+ley|\s+acuerdo|\s+ecyt)?|dcto\.?\s*acdo\.?|resoluci[oó]n(?:\s+(?:nacional|provincial))?)\s*(?:(?:n(?:ro)?|numero)\s*(?:[º°ª]\.?|\.\s*[º°ª]?|)?\s*)?(\d[\d.]*(?:\s*\/\s*\d{2,4})?)/gi;
+  for (const match of normalizedValue.matchAll(pattern)) {
     const label = normalizeNorm(match[1]).replace(/\s+/g, " ");
     const rawNumber = match[2].replace(/\s/g, "");
     const [numberPart, yearPart] = rawNumber.split("/");

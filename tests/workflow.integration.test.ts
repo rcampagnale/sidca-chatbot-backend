@@ -398,7 +398,7 @@ test("Caso 25: fuentes inactivas del manifiesto v1.9 no se descargan ni llegan a
   assert.ok(inactiveUrls.every((url:string)=>!fetched.includes(url)));
 });
 
-async function runWithSources(pregunta: string, fuentes: any[], payloads: Record<string, unknown>, answer: string) {
+async function runWithSources(pregunta: string, fuentes: any[], payloads: Record<string, unknown>, answer: string, dominio?: string) {
   now += 6 * 60_000;
   const fetched: string[] = [];
   const before = requests.length;
@@ -411,13 +411,93 @@ async function runWithSources(pregunta: string, fuentes: any[], payloads: Record
     throw new Error(`unexpected URL ${url}`);
   }, groqClient: mockClient });
   try {
-    const result = await runGroqWorkflow({ pregunta });
+    const result = await runGroqWorkflow({ pregunta, ...(dominio ? { dominio: dominio as any } : {}) });
     const prompt = requests.length > before ? requests.at(-1).messages[1].content : "";
     return { result, prompt, fetched, generated: requests.length > before };
   } finally {
     mockAnswer = previousAnswer;
   }
 }
+
+test("regresión focalizada: variantes inequívocas de Decreto-Ley 3387 recuperan el artículo 38", async () => {
+  const decreeLawArticle38 = [{
+    id: "LEY3387-ART-038", tipo: "articulo", articulo: "Artículo 38", numero_articulo: 38,
+    contenido: "ARTICULO 38.- Será Organismo del Gobierno Escolar la Dirección General de la Enseñanza Privada para todo nivel pre-primario y primario que dependerá del Consejo General de Educación de la Provincia.",
+    documento: "Decreto-Ley 3387/1978", norma_original: "Decreto-Ley 3387/1978", dominio: "educacion_privada",
+    jurisdiccion: "Catamarca", estado_vigencia: "Texto actualizado según Ley 4357; vigencia posterior no verificada.",
+  }];
+  const sources = [{ id: "decreto_ley_3387_educacion_privada", dominio: "educacion_privada", referencia: "Decreto-Ley 3387/1978", url: "mock://decreto-ley-3387-real", activo: true }];
+  const payloads = { "mock://decreto-ley-3387-real": decreeLawArticle38 };
+  const variants = [
+    "¿Qué establece el artículo 38 del Decreto-Ley 3387/1978?",
+    "¿Qué establece el artículo 38 del Decreto Ley 3387/1978?",
+    "¿Qué establece el artículo 38 del Decreto ley 3387 barra 1978?",
+  ];
+  for (const question of variants) {
+    const outcome = await runWithSources(question, sources, payloads,
+      "El artículo 38 del Decreto-Ley 3387/1978 dispone que la Dirección General de la Enseñanza Privada es organismo del Gobierno Escolar.");
+    assert.equal(outcome.result.dominio, "educacion_privada");
+    assert.ok(outcome.result.articulos.some((item: any) => String(item.articulo).includes("38")));
+    assert.match(JSON.stringify(outcome.result), /Decreto-Ley 3387\/1978/);
+    assert.match(JSON.stringify(outcome.result), /Será Organismo del Gobierno Escolar/);
+  }
+});
+
+test("regresión focalizada: cursos aprobados se resuelven como servicio con o sin dominio general", async () => {
+  const sources = [{ id: "servicios_sidca_app", dominio: "servicios", referencia: "Servicios institucionales de la App SiDCa", url: "mock://approved-courses", activo: true }];
+  const payloads = { "mock://approved-courses": serviciosSidca };
+  const scenarios = [
+    { question: "¿Dónde puedo consultar mis cursos aprobados?" },
+    { question: "¿Dónde veo mis cursos aprobados?", dominio: "general" },
+    { question: "¿Cómo consulto las capacitaciones que aprobé?" },
+    { question: "¿Dónde puedo consultar mis cursos aprobados en la App SIDCA?", dominio: "general" },
+  ];
+  for (const scenario of scenarios) {
+    const before = requests.length;
+    const outcome = await runWithSources(scenario.question, sources, payloads, "no debe llamarse a Groq", scenario.dominio);
+    assert.equal(outcome.result.dominio, "servicios", scenario.question);
+    assert.equal(outcome.generated, false, scenario.question);
+    assert.equal(requests.length, before, scenario.question);
+    assert.match(outcome.result.respuesta, /Información\s*>\s*Capacitaciones\s*>\s*Cursos Aprobados/i);
+    assert.ok(outcome.result.referencias.some((reference: string) => /Capacitaciones/i.test(reference)));
+  }
+});
+
+test("regresión focalizada: certificados de capacitación usan servicio, licencia por curso o examen sigue en licencias", async () => {
+  const serviceSources = [{ id: "servicios_sidca_app", dominio: "servicios", referencia: "Servicios institucionales de la App SiDCa", url: "mock://training-certificates", activo: true }];
+  const serviceOutcome = await runWithSources("¿Dónde están mis certificados de capacitación?", serviceSources,
+    { "mock://training-certificates": servicesCertificatesUpdated }, "no debe llamarse a Groq", "general");
+  assert.equal(serviceOutcome.result.dominio, "servicios");
+  assert.equal(serviceOutcome.generated, false);
+  assert.match(serviceOutcome.result.respuesta, /Información\s*>\s*Capacitaciones\s*>\s*Cursos Aprobados/i);
+
+  const licenseSources = [{ id: "licencias_docentes_provincial", dominio: "licencias", referencia: "Decreto Acuerdo 1092/2015 – Régimen de Licencias Docentes", url: "mock://training-licenses", activo: true }];
+  for (const question of ["¿Qué licencia corresponde por capacitación con auspicio oficial?", "¿Qué licencia corresponde para rendir un examen?"]) {
+    const outcome = await runWithSources(question, licenseSources, { "mock://training-licenses": licenciaRegression }, "La consulta corresponde al régimen de licencias.", "general");
+    assert.equal(outcome.result.dominio, "licencias", question);
+  }
+});
+
+test("regresión focalizada: Decreto 413/2000 artículo 25 funciona y artículo 84 no se reincorpora", async () => {
+  const sumariosArticle25 = [{
+    id: "DEC413-ANEXO-ART-025", tipo: "articulo", articulo: "25", numero_articulo: 25,
+    contenido: "ARTÍCULO 25° (Texto según Dcto. T.R. y H. N° 682/21, art. 2°): De la inhibición y recusación: El Director Provincial de Sumarios Docentes, el Instructor Sumariantes y el Secretario Actuante podrán INHIBIRSE o ser RECUSADOS con expresión de causa. La inhibición espontánea de los funcionarios actuantes, deberá efectuarse inmediatamente al tomar conocimiento de la causal de inhibición. En el supuesto que la inhibición o recusación recaiga sobre el Director Provincial de Sumarios Docentes, lo subrogará otro funcionario de igual rango o superior al mismo, designado por Resolución del Ministerio de Trabajo y Recursos Humanos.",
+    documento: "Decreto 413/2000", norma_original: "Decreto 413/2000", componente_normativo: "Anexo del Reglamento de Sumarios",
+    dominio: "sumarios", jurisdiccion: "Provincial — Catamarca",
+  }];
+  const sources = [{ id: "sumarios_decreto_413_2000", dominio: "sumarios", referencia: "Decreto 413/2000 — Reglamento de Sumarios", url: "mock://sumarios-413", activo: true }];
+  const payloads = { "mock://sumarios-413": sumariosArticle25 };
+  const article25 = await runWithSources("¿Qué establece el artículo 25 del Reglamento de Sumarios del Decreto 413/2000?", sources, payloads,
+    "El artículo 25 regula la inhibición y recusación de las autoridades sumariales.");
+  assert.equal(article25.result.dominio, "sumarios");
+  assert.ok(article25.result.articulos.some((item: any) => String(item.articulo).includes("25")));
+  assert.match(JSON.stringify(article25.result.articulos), /INHIBIRSE o ser RECUSADOS/);
+  const article84 = await runWithSources("¿Qué establece el artículo 84 del Reglamento de Sumarios del Decreto 413/2000?", sources, payloads,
+    "no debe llamarse a Groq");
+  assert.equal(article84.generated, false);
+  assert.match(article84.result.respuesta, /no contiene el\/los artículo\/s solicitado\/s: 84/);
+  assert.equal(article84.result.articulos.some((item: any) => String(item.articulo).includes("84")), false);
+});
 
 async function runWithStructuredV111(pregunta: string, options: {
   includeDocente?: boolean;
