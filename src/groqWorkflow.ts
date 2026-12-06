@@ -1457,6 +1457,29 @@ function isAppNavigationServicesQuestion(pregunta: string): boolean {
   );
 }
 
+function isMedicalCertificateQuestion(pregunta: string): boolean {
+  const text = normalizeText(pregunta);
+  return /\b(?:certificados?\s+medicos?|carpetas?\s+medicas?)\b/.test(text);
+}
+
+function isApprovedCoursesServiceQuestion(pregunta: string): boolean {
+  const text = normalizeText(pregunta);
+  if (parseNormativeReferences(pregunta).length || extractArticleNumbersFromQuery(pregunta).length) return false;
+  if (/\b(?:licencias?|examen|rendir)\b/.test(text) || isMedicalCertificateQuestion(pregunta)) return false;
+
+  const asksForInformation = /\b(?:donde|como|consult\w*|ver|veo|busc\w*|encuentr\w*|ubic\w*|acced\w*|obten\w*|estan|esta)\b/.test(text);
+  const refersToApprovedCourses = /\b(?:cursos?\s+aprobados?|capacitaciones?\s+aprobadas?|(?:cursos?|capacitaciones?)\s+que\s+aprobe)\b/.test(text);
+  return asksForInformation && refersToApprovedCourses;
+}
+
+function isTrainingCertificatesServiceQuestion(pregunta: string): boolean {
+  const text = normalizeText(pregunta);
+  if (parseNormativeReferences(pregunta).length || extractArticleNumbersFromQuery(pregunta).length) return false;
+  if (isMedicalCertificateQuestion(pregunta) || /\blicencias?\b/.test(text)) return false;
+  return /\b(?:donde|como|consult\w*|ver|veo|busc\w*|encuentr\w*|ubic\w*|acced\w*|obten\w*|estan|esta)\b/.test(text)
+    && /\bcertificados?\b/.test(text) && /\bcapacitaciones?\b/.test(text);
+}
+
 function classifyDomain(
   pregunta: string,
   dominio?: DominioBackend
@@ -1513,6 +1536,8 @@ function classifyDomain(
     if (/\b(?:licencia|licencias|inasistencia|maternidad|tratamiento|franquicia)\b/.test(text)) return "licencias";
     return "general";
   }
+  if (/\blicencias?\b/.test(text) && /\b(?:capacitacion|curso|examen|rendir)\b/.test(text)) return "licencias";
+  if (isApprovedCoursesServiceQuestion(intentQuestion) || isTrainingCertificatesServiceQuestion(intentQuestion)) return "servicios";
   const nomenclatorMetrics = /\b(?:horas? (?:reloj|catedra)|minutos? reloj|carga horaria|punt(?:os?|aje)|incompatibilidad|jornada)\b/.test(text);
   const nomenclatorComparison = /\b(?:comparar|comparacion|compara|compar[aá]|diferencias?|versus|vs|contra)\b/.test(text);
   const teacherRoleAliases = ["director", "directora", "vicedirector", "vicedirectora", "secretario", "secretaria", "prosecretario", "prosecretaria", "maestro", "maestra", "profesor", "profesora", "preceptor", "preceptora", "bibliotecario", "bibliotecaria", "supervisor", "supervisora", "rector", "rectora", "vicerrector", "vicerrectora", "regente", "regenta", "bedel", "tutor", "tutora", "coordinador", "coordinadora", "ayudante", "maestro de sala", "maestro especial", "cargo docente"];
@@ -3356,6 +3381,11 @@ const SERVICE_EXPANSIONS: ServiceExpansion[] = [
     preferredIds: ["sidca_red_convenios", "sidca_contactos_institucionales"],
   },
   {
+    triggers: ["cursos aprobados", "curso aprobado", "capacitaciones aprobadas", "capacitacion aprobada", "cursos que aprobe", "capacitaciones que aprobe"],
+    terms: ["cursos aprobados informacion capacitaciones cursos disponibles registro asistencia"],
+    preferredIds: ["sidca_capacitaciones"],
+  },
+  {
     triggers: ["capacitaciones", "capacitacion", "capacitación", "cursos disponibles", "curso disponible", "inscribo a un curso", "inscripcion a curso", "inscripción a curso", "aula virtual", "registro de asistencia", "secretaria de capacitacion", "secretaría de capacitación"],
     terms: ["capacitaciones cursos disponibles aula virtual secretaria de capacitacion whatsapp inscripcion registro asistencia"],
     preferredIds: ["sidca_capacitaciones", "sidca_contactos_institucionales"],
@@ -3495,11 +3525,7 @@ function isServicesQuestion(pregunta: string): boolean {
     text.includes("licencias") ||
     text.includes("regimen de licencias");
 
-  const isCertificateMedical =
-    text.includes("certificado medico") ||
-    text.includes("certificado mdico") ||
-    text.includes("carpeta medica") ||
-    text.includes("carpeta mdica");
+  const isCertificateMedical = isMedicalCertificateQuestion(pregunta);
 
   const matched = getMatchedServiceExpansions(pregunta);
 
@@ -3579,7 +3605,7 @@ function collectPreferredServiceChunks(
   const preferredIds = Array.from(
     new Set(matched.flatMap((item) => item.preferredIds).map(normalizeText))
   );
-  const isCertificateRequest = /\bcertificados?\b/.test(normalizeText(pregunta)) && !/certificado medico/.test(normalizeText(pregunta));
+  const isCertificateRequest = /\bcertificados?\b/.test(normalizeText(pregunta)) && !isMedicalCertificateQuestion(pregunta);
   if (isCertificateRequest) {
     const certificateId = normalizeText("sidca_certificados");
     const contactId = normalizeText("sidca_contactos_institucionales");
@@ -5540,10 +5566,29 @@ function reconcileAnswerOptions(answer: string, question: string, parsed: Parsed
 function buildDocumentedServiceAnswer(chunks: LocalChunk[], pregunta: string): { answer: string; chunk: LocalChunk | null } | null {
   const normalizedQuestion = normalizeText(pregunta);
   const attendanceProofRequest = /\bconstancias?\b/.test(normalizedQuestion) && /\basistencia presencial\b/.test(normalizedQuestion);
-  const isCertificateRequest = !attendanceProofRequest && /\bcertificados?\b/.test(normalizedQuestion) && !/certificado medico/.test(normalizedQuestion);
+  const isCertificateRequest = !attendanceProofRequest && /\bcertificados?\b/.test(normalizedQuestion) && !isMedicalCertificateQuestion(pregunta);
   if (attendanceProofRequest) {
     const sourceChunk = chunks.find((chunk) => getServiceItemId(chunk) === normalizeText("sidca_certificados")) || null;
     return { answer: "La documentación distingue los certificados de capacitación de las constancias de asistencia presencial, pero no describe en esta ficha el procedimiento para solicitar una constancia. No puedo inferirlo a partir del trámite de certificados de cursos.", chunk: sourceChunk };
+  }
+  if (isApprovedCoursesServiceQuestion(pregunta)) {
+    const training = chunks.find((chunk) => getServiceItemId(chunk) === normalizeText("sidca_capacitaciones"));
+    if (training) {
+      const raw = typeof training.raw === "object" && training.raw !== null
+        ? training.raw as Record<string, unknown>
+        : {};
+      const location = getObjectField(training.raw, ["ubicacion_app"]);
+      const options = Array.isArray(raw.opciones_app) ? raw.opciones_app.map((option: unknown) => String(option || "")) : [];
+      const approvedOption = options.find((option: string) => normalizeText(option) === "cursos aprobados");
+      if (location && approvedOption) {
+        const path = location.split(">").map((part) => part.trim()).filter((part) => part && normalizeText(part) !== "home");
+        const normalizedPath = path.map(normalizeText);
+        if (!normalizedPath.includes(normalizeText(approvedOption))) path.push(approvedOption);
+        return { answer: `Podés consultar tus cursos aprobados en ${path.join(" > ")}.`, chunk: training };
+      }
+      const suggestedTraining = getObjectField(training.raw, ["respuesta_sugerida"]);
+      if (suggestedTraining && /cursos? aprobados?/i.test(suggestedTraining)) return { answer: suggestedTraining.trim(), chunk: training };
+    }
   }
   const primary = isCertificateRequest
     ? chunks.find((chunk) => getServiceItemId(chunk) === normalizeText("sidca_certificados"))

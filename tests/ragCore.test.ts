@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { activeSources, attachDocumentControl, chunkMatchesNormativeReference, chunkNormativeReferenceRole, classifyNomenclator, normalizeNorm, parseNormativeReferences, rankNormative, recordsFromDocument, sourceFingerprint, type RagChunk } from "../src/ragCore.js";
+import { activeSources, attachDocumentControl, chunkMatchesNormativeReference, chunkNormativeReferenceRole, classifyNomenclator, normalizeNorm, normativeReferenceMatches, parseNormativeReferences, rankNormative, recordsFromDocument, sourceFingerprint, type RagChunk } from "../src/ragCore.js";
 
 const manifest = JSON.parse(await readFile(new URL("./fixtures/manifest.json", import.meta.url), "utf8"));
 const nomen = JSON.parse(await readFile(new URL("./fixtures/nomencladores.json", import.meta.url), "utf8"));
@@ -52,6 +52,27 @@ test("parsea Ley Provincial, símbolo N.º, puntos y año abreviado",()=>assert.
  {kind:"ley",number:"5381",qualifier:"provincial",jurisdiction:"provincial"},{kind:"decreto",number:"533",year:"2021",qualifier:"acuerdo"}
 ]));
 test("reconoce Decreto-Ley como tipo independiente",()=>assert.equal(parseNormativeReferences("Decreto-Ley Nº 3.387")[0].kind,"decreto-ley"));
+for (const [label, query] of [
+ ["con guion", "Decreto-Ley 3387/1978"],
+ ["con espacio", "Decreto Ley 3387/1978"],
+ ["barra escrita", "Decreto ley 3387 barra 1978"],
+ ["símbolo N.º", "Decreto-Ley N.º 3387/1978"],
+ ["número sin año", "Decreto-Ley 3387"],
+] as const) test(`parsea Decreto-Ley 3387 ${label} con tipo exacto`, () => {
+ const parsed = parseNormativeReferences(query);
+ assert.equal(parsed.length, 1);
+ assert.deepEqual(parsed[0], { kind: "decreto-ley", number: "3387", ...(query.includes("1978") ? { year: "1978" } : {}) });
+});
+test("barra no cambia la clase jurídica de una ley ni interpreta números sin tipo", () => {
+ assert.deepEqual(parseNormativeReferences("Ley 3387 barra 1978"), [{ kind: "ley", number: "3387", year: "1978" }]);
+ assert.deepEqual(parseNormativeReferences("3387 barra 1978"), []);
+});
+test("Decreto-Ley 3387 y Ley 3387 no se sustituyen entre sí", () => {
+ const decreeLaw = parseNormativeReferences("Decreto ley 3387/1978")[0];
+ const ordinaryLaw = parseNormativeReferences("Ley 3387/1978")[0];
+ assert.equal(normativeReferenceMatches(decreeLaw, [ordinaryLaw]), false);
+ assert.equal(normativeReferenceMatches(ordinaryLaw, [decreeLaw]), false);
+});
 test("no exige que la jurisdicción de consulta se repita en la identidad cuando no fue pedida",()=>assert.equal(rankNormative([{...base[1],sourceId:"ley_5381",norm:"Ley 5381",source:"Ley 5381",jurisdiction:"Catamarca",article:"49"}],"Ley 5381 artículo 49").length,1));
 test("jurisdicción explícita impide confundir norma nacional con provincial",()=>assert.equal(rankNormative([{...base[1],sourceId:"ley_5381",norm:"Ley 5381",source:"Ley 5381",jurisdiction:"Catamarca",article:"49"}],"Ley Nacional 5381 artículo 49").length,0));
 test("identidad normativa distingue norma original y modificatoria en los mismos metadatos",()=>{
